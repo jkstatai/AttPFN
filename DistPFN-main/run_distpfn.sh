@@ -17,5 +17,7 @@ module load CUDA/12.4.0
 
 pip install --user tabpfn openml scikit-learn tqdm torch pandas
 
+export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxGZwOSprBnMF2EAUo"
+
 cd /scratch/jk201/AttPFN/DistPFN-main
 python -m src.evals.eval_TABPFN_shift_O

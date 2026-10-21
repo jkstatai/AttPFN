@@ -197,8 +197,8 @@ for did in tqdm(openml_list.index):
                 impute=True, one_hot=True, standardize=False,
                 cat_features=categorical_feats)
 
-            y_train_np = y_train.numpy().astype(int)
-            y_test_np  = y_test.numpy().astype(int)
+            y_train_np = np.array(y_train).astype(int)
+            y_test_np  = np.array(y_test).astype(int)
 
             values = []
 

@@ -209,19 +209,21 @@ for did in tqdm(openml_list.index):
                         n_estimators=N_ensemble_configurations,
                     )
 
-                    # ── Register attention hooks before forward pass ──────────
-                    extractor = AttentionExtractor()
-                    extractor.register(classifier.model_ if hasattr(classifier, 'model_') else classifier)
-
                     start = time.time()
                     classifier.fit(X_train, y_train)
 
-                    # Re-register after fit (model_ is set after fit)
-                    extractor.remove()
-                    if hasattr(classifier, 'model_'):
-                        extractor.register(classifier.model_)
-                    elif hasattr(classifier, 'model'):
-                        extractor.register(classifier.model)
+                    # Register hooks after fit — find the underlying torch model
+                    extractor = AttentionExtractor()
+                    underlying = None
+                    for attr in ['model_', 'model', 'network', 'transformer']:
+                        candidate = getattr(classifier, attr, None)
+                        if candidate is not None and isinstance(candidate, torch.nn.Module):
+                            underlying = candidate
+                            break
+                    if underlying is None:
+                        # last resort: classifier itself
+                        underlying = classifier
+                    extractor.register(underlying)
 
                     y_prob = classifier.predict_proba(X_test)   # (n_test, n_classes)
                     extractor.remove()

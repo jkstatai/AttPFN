@@ -19,6 +19,10 @@ openml_list = OPENML_LIST
 AttPFN_mode   = True
 AttPFN_T_mode = False   # set True to use temperature-scaled variant
 
+# ── Local model weights path ───────────────────────────────────────────────────
+BINARY_CKPT     = '/scratch/jk201/tabpfn3_weights/tabpfn-v3-classifier-v3_20260417_binary.ckpt'
+MULTICLASS_CKPT = '/scratch/jk201/tabpfn3_weights/tabpfn-v3-classifier-v3_20260417_multiclass.ckpt'
+
 # ── Read beta and SEED from SLURM array task ID ────────────────────────────────
 betas = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0]
 seeds = [2025, 2026, 2027, 2028, 2029]
@@ -40,31 +44,74 @@ else:
 CHECKPOINT_PATH = os.path.join(BASE_DIR, f'data/checkpoint_{ckpt_tag}.pkl')
 
 
-# ── AttPFN correction (inline, no extra import needed) ────────────────────────
+# ── AttPFN correction ─────────────────────────────────────────────────────────
 class AttentionExtractor:
-    """Registers forward hooks on TabPFN's ICL transformer to capture attention weights."""
+    """
+    Hooks ICLAttention.forward inputs in TabPFN v3 to compute
+    test→train attention weights manually (since Flash Attention
+    does not return attention weights).
+    """
 
     def __init__(self):
-        self.attention_weights = []   # list of (n_test, n_train) per layer per head
+        self.attention_weights = []   # list of (n_test, n_train) numpy arrays
         self._hooks = []
 
-    def register(self, model):
-        """Walk the model and hook every attention module."""
+    def register(self, models):
+        """
+        Args:
+            models: list of nn.Module (clf.models_)
+        """
         self.attention_weights = []
         self._hooks = []
 
         def _hook(module, input, output):
-            # output is typically (attn_output, attn_weights) or just attn_output
-            if isinstance(output, tuple) and len(output) >= 2:
-                w = output[1]   # (batch, heads, tgt, src)
-                if w is not None:
-                    self.attention_weights.append(w.detach().cpu())
+            try:
+                # input[0] = x_BRE: (B, R, E)
+                # input[1] = single_eval_pos = n_train (int)
+                x = input[0]
+                n_train = input[1]
+                if n_train is None:
+                    return
+                B, R, E = x.shape
+                n_test = R - n_train
+                if n_test <= 0:
+                    return
 
-        for name, module in model.named_modules():
-            # TabPFN v2/v3 uses MultiheadAttention internally
-            if hasattr(module, 'out_proj') and hasattr(module, 'in_proj_weight'):
-                h = module.register_forward_hook(_hook)
-                self._hooks.append(h)
+                with torch.no_grad():
+                    # compute q for test rows, k for train rows
+                    q = module.q_projection(x[:, n_train:])       # (B, n_test, H*D)
+                    k = module.k_projection(x[:, :n_train])        # (B, n_train, Hkv*D)
+
+                    H   = module.num_heads
+                    Hkv = module.num_kv_heads
+                    D   = module.head_dim
+
+                    q = q.view(B, n_test,  H,   D)   # (B, n_test,  H,   D)
+                    k = k.view(B, n_train, Hkv, D)   # (B, n_train, Hkv, D)
+
+                    # expand k heads if GQA (Hkv < H)
+                    if Hkv != H:
+                        repeat = H // Hkv
+                        k = k.repeat(1, 1, repeat, 1)   # (B, n_train, H, D)
+
+                    # attention scores: (B, H, n_test, n_train)
+                    scale = D ** -0.5
+                    scores = torch.einsum('bthd,bshd->bhts', q, k) * scale
+                    attn = torch.softmax(scores, dim=-1)
+
+                    # average over batch and heads → (n_test, n_train)
+                    attn = attn.mean(dim=(0, 1)).detach().cpu().float().numpy()
+                    self.attention_weights.append(attn)
+
+            except Exception as e:
+                pass   # silently skip if something goes wrong
+
+        for m in models:
+            for name, mod in m.named_modules():
+                # hook every icl_blocks.N.icl_attention
+                if 'icl_blocks' in name and name.endswith('icl_attention'):
+                    h = mod.register_forward_hook(_hook)
+                    self._hooks.append(h)
 
     def remove(self):
         for h in self._hooks:
@@ -72,32 +119,10 @@ class AttentionExtractor:
         self._hooks = []
 
     def get_alpha(self, n_train, n_test):
-        """
-        Average attention weights over layers/heads.
-        Returns alpha of shape (n_test, n_train).
-        """
+        """Average over layers → (n_test, n_train), row-normalized."""
         if not self.attention_weights:
             return None
-
-        alphas = []
-        for w in self.attention_weights:
-            # w: (batch, heads, tgt_len, src_len)
-            # We want the test→train block
-            w_avg = w.mean(dim=1)         # (batch, tgt_len, src_len)
-            w_avg = w_avg[0]              # (tgt_len, src_len) — batch=1 for TabPFN
-            # tgt_len = n_train + n_test, src_len = n_train + n_test (causal or full)
-            # Take the bottom-right block: test rows attending to train cols
-            tgt = w_avg.shape[0]
-            src = w_avg.shape[1]
-            if tgt >= n_test and src >= n_train:
-                block = w_avg[-n_test:, :n_train]    # (n_test, n_train)
-                alphas.append(block.numpy())
-
-        if not alphas:
-            return None
-
-        alpha = np.stack(alphas, axis=0).mean(axis=0)   # (n_test, n_train)
-        # row-normalize so each test point's weights sum to 1
+        alpha = np.stack(self.attention_weights, axis=0).mean(axis=0)
         row_sum = alpha.sum(axis=1, keepdims=True) + 1e-12
         return alpha / row_sum
 
@@ -109,19 +134,18 @@ def attpfn_correct(y_prob, y_train_np, alpha, temperature_scale=False):
     Args:
         y_prob       : (n_test, n_classes) raw probabilities from TabPFN
         y_train_np   : (n_train,) integer labels
-        alpha        : (n_test, n_train) attention weights
+        alpha        : (n_test, n_train) attention weights, or None
         temperature_scale: if True, apply temperature scaling first (AttPFN-T)
 
     Returns:
         corrected (n_test, n_classes) normalized probabilities
     """
     n_classes = y_prob.shape[1]
-    p_train = np.bincount(y_train_np, minlength=n_classes) / len(y_train_np)   # (n_classes,)
+    p_train = np.bincount(y_train_np, minlength=n_classes) / len(y_train_np)
 
     # ── Optional temperature scaling (AttPFN-T) ───────────────────────────────
     if temperature_scale:
         p_test_avg = y_prob.mean(axis=0)
-        # cross-entropy as temperature
         tau = -np.sum(p_test_avg * np.log(np.clip(p_train, 1e-12, 1.0)))
         if tau > 0:
             logits = np.log(np.clip(y_prob, 1e-12, 1.0)) / tau
@@ -130,12 +154,12 @@ def attpfn_correct(y_prob, y_train_np, alpha, temperature_scale=False):
             y_prob /= y_prob.sum(axis=1, keepdims=True)
 
     # ── Label shift factor ────────────────────────────────────────────────────
-    p_test_est = y_prob.mean(axis=0)                            # (n_classes,)
-    label_factor = p_test_est / (p_train + 1e-12)               # (n_classes,)
+    p_test_est   = y_prob.mean(axis=0)
+    label_factor = p_test_est / (p_train + 1e-12)
 
     # ── Feature shift factor ──────────────────────────────────────────────────
     if alpha is not None:
-        feat_factor = np.zeros((y_prob.shape[0], n_classes))    # (n_test, n_classes)
+        feat_factor = np.zeros((y_prob.shape[0], n_classes))
         for c in range(n_classes):
             mask = (y_train_np == c)
             if mask.sum() > 0:
@@ -143,12 +167,11 @@ def attpfn_correct(y_prob, y_train_np, alpha, temperature_scale=False):
             else:
                 feat_factor[:, c] = 1.0
     else:
-        # fallback: no attention → pure label shift (DistPFN)
         feat_factor = np.ones_like(y_prob)
 
     # ── Combine and normalize ─────────────────────────────────────────────────
     corrected = y_prob * label_factor[None, :] * feat_factor
-    row_sum = corrected.sum(axis=1, keepdims=True)
+    row_sum   = corrected.sum(axis=1, keepdims=True)
     corrected = corrected / (row_sum + 1e-12)
     return corrected
 
@@ -200,6 +223,10 @@ for did in tqdm(openml_list.index):
             y_train_np = np.array(y_train).astype(int)
             y_test_np  = np.array(y_test).astype(int)
 
+            # pick checkpoint based on number of classes
+            n_classes = len(np.unique(y_train_np))
+            model_path = BINARY_CKPT if n_classes == 2 else MULTICLASS_CKPT
+
             values = []
 
             for N_ensemble_configurations in ensemble_configurations:
@@ -207,23 +234,15 @@ for did in tqdm(openml_list.index):
                     classifier = TabPFNClassifier(
                         device=device,
                         n_estimators=N_ensemble_configurations,
+                        model_path=model_path,
                     )
 
                     start = time.time()
                     classifier.fit(X_train, y_train)
 
-                    # Register hooks after fit — find the underlying torch model
+                    # ── Register hooks on all ICL attention layers ────────────
                     extractor = AttentionExtractor()
-                    underlying = None
-                    for attr in ['model_', 'model', 'network', 'transformer']:
-                        candidate = getattr(classifier, attr, None)
-                        if candidate is not None and isinstance(candidate, torch.nn.Module):
-                            underlying = candidate
-                            break
-                    if underlying is None:
-                        # last resort: classifier itself
-                        underlying = classifier
-                    extractor.register(underlying)
+                    extractor.register(classifier.models_)
 
                     y_prob = classifier.predict_proba(X_test)   # (n_test, n_classes)
                     extractor.remove()

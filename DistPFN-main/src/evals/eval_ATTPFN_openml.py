@@ -42,6 +42,29 @@ ckpt_tag = f'{METHOD}_beta{beta}_alpha{ALPHA}_seed{SEED}'
 CHECKPOINT_PATH = os.path.join(BASE_DIR, f'data/checkpoint_{ckpt_tag}.pkl')
 
 
+# ── Helper functions (copied from original DistPFN code) ──────────────────────
+def cross_entropy(p, q, eps=1e-12):
+    """Compute cross entropy H(p, q). Same as original eval_TABPFN_shift_O.py"""
+    p = np.asarray(p)
+    q = np.clip(q, eps, 1.0)
+    log_q = np.log(q)
+    if p.ndim == 1:
+        return -np.sum(p * log_q)
+    ce = -np.sum(p * log_q, axis=1)
+    return ce
+
+
+def softmax_temperature(p, T=1.0):
+    """Temperature-scaled softmax. Same as original eval_TABPFN_shift_O.py"""
+    if np.isscalar(T) or (isinstance(T, np.ndarray) and T.ndim == 0):
+        p = p / T
+    else:
+        p = p / T[:, np.newaxis]
+    p = p - np.max(p, axis=-1, keepdims=True)
+    exp_p = np.exp(p)
+    return exp_p / np.sum(exp_p, axis=-1, keepdims=True)
+
+
 # ── AttPFN attention extractor ────────────────────────────────────────────────
 class AttentionExtractor:
     """
@@ -115,14 +138,19 @@ def attpfn_correct(y_prob, y_train_np, alpha, temperature_scale=False):
     p_train   = np.bincount(y_train_np, minlength=n_classes) / len(y_train_np)
 
     if temperature_scale:
-        p_test_avg = y_prob.mean(axis=0)
-        tau = -np.sum(p_test_avg * np.log(np.clip(p_train, 1e-12, 1.0)))
-        if tau > 0:
-            logits = np.log(np.clip(y_prob, 1e-12, 1.0)) / tau
-            logits -= logits.max(axis=1, keepdims=True)
-            y_prob  = np.exp(logits)
-            y_prob /= y_prob.sum(axis=1, keepdims=True)
+        # ── DistPFN-T: exact same logic as original eval_TABPFN_shift_O.py ──
+        # Step 1: compute average test prediction (one vector, not per-sample)
+        P_test_avg    = y_prob.mean(axis=0)                        # shape: (n_classes,)
+        # Step 2: compute tau = CE(P_test_avg, p_train)
+        tau           = cross_entropy(P_test_avg, p_train)         # scalar
+        # Step 3: temperature-scale only the AVERAGE vector
+        P_test_adj    = softmax_temperature(P_test_avg, T=tau)     # shape: (n_classes,)
+        # Step 4: broadcast P_test_adj across all test samples, divide by train prior
+        adjusted      = (y_prob * P_test_adj) / (p_train + 1e-8)  # shape: (n_test, n_classes)
+        y_prob        = adjusted / adjusted.sum(axis=1, keepdims=True)
+        return y_prob
 
+    # ── AttPFN: label factor + feature factor ─────────────────────────────────
     p_test_est   = y_prob.mean(axis=0)
     label_factor = p_test_est / (p_train + 1e-12)
 

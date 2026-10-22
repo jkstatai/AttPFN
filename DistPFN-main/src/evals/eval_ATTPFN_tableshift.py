@@ -29,7 +29,7 @@ MULTICLASS_CKPT = '/scratch/jk201/tabpfn3_weights/tabpfn-v3-classifier-v3_202604
 # ── TableShift cache dir ───────────────────────────────────────────────────────
 TABLESHIFT_CACHE = os.environ.get("TABLESHIFT_CACHE", "/scratch/jk201/tableshift_cache")
 
-# ── All 16 TableShift benchmark tasks ─────────────────────────────────────────
+# ── 12 auto-download TableShift tasks (manual-download tasks excluded) ─────────
 TABLESHIFT_TASKS = [
     "acsfoodstamps",
     "acsincome",
@@ -39,14 +39,10 @@ TABLESHIFT_TASKS = [
     "brfss_blood_pressure",
     "brfss_diabetes",
     "diabetes_readmission",
-    "heloc",
-    "mimic_extract_los_3",
-    "mimic_extract_mort_hosp",
     "nhanes_cholesterol",
     "assistments",
     "college_scorecard",
     "nhanes_lead",
-    "physionet",
 ]
 
 ensemble_configurations = [4, 8, 16, 32]

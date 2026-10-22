@@ -31,10 +31,6 @@ TABLESHIFT_CACHE = os.environ.get("TABLESHIFT_CACHE", "/scratch/jk201/tableshift
 
 # ── 12 auto-download TableShift tasks (manual-download tasks excluded) ─────────
 TABLESHIFT_TASKS = [
-    "acsfoodstamps",
-    "acsincome",
-    "acspubcov",
-    "acsunemployment",
     "anes",
     "brfss_blood_pressure",
     "brfss_diabetes",

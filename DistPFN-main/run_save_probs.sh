@@ -1,15 +1,24 @@
 #!/bin/bash
 #SBATCH --job-name=save_probs
-#SBATCH --array=0-89
-#SBATCH --time=4:00:00
-#SBATCH --gres=gpu:1
-#SBATCH --mem=32G
+#SBATCH --mail-user=jk201@rice.edu
+#SBATCH --mail-type=ALL
+#SBATCH --account=ml75
+#SBATCH --partition=commons
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --output=logs/save_probs_%A_%a.out
+#SBATCH --mem=32G
+#SBATCH --gres=gpu:h200:1
+#SBATCH --time=24:00:00
+#SBATCH --array=0-89
 
-source ~/.bashrc
-conda activate your_env
+module load GCCcore/13.2.0 Python/3.11.5
+module load CUDA/12.4.0
+module load git
+
+export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxG"
+
+echo "SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID"
 
 cd /scratch/jk201/AttPFN/DistPFN-main
-
 python -m src.evals.eval_save_probs

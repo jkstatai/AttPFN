@@ -1,14 +1,20 @@
 #!/bin/bash
 #SBATCH --job-name=eval
-#SBATCH --array=0-89
-#SBATCH --time=0:30:00
-#SBATCH --mem=16G
+#SBATCH --mail-user=jk201@rice.edu
+#SBATCH --mail-type=ALL
+#SBATCH --account=ml75
+#SBATCH --partition=commons
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2
-#SBATCH --output=logs/eval_%x_%A_%a.out
+#SBATCH --mem=16G
+#SBATCH --time=0:30:00
+#SBATCH --array=0-89
 
-source ~/.bashrc
-conda activate your_env
+module load GCCcore/13.2.0 Python/3.11.5
+module load git
+
+echo "METHOD=$METHOD  SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID"
 
 cd /scratch/jk201/AttPFN/DistPFN-main
-
 python -m src.evals.eval_openml

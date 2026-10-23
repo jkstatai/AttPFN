@@ -8,6 +8,7 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=tabpfn    sbatch --array=0-89 run_eval.sh
   METHOD=distpfn_t sbatch --array=0-89 run_eval.sh
   METHOD=attpfn    sbatch --array=0-89 run_eval.sh
+  METHOD=bbse      sbatch --array=0-89 run_eval.sh
 
 Run eval_save_probs.py first to generate the .pkl files.
 """
@@ -109,13 +110,23 @@ def apply_correction(y_prob, y_train_np, attn, method):
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
-    # ── Add new methods here ──────────────────────────────────────────────────
-    # elif method == "mymethod":
-    #     ...
-    # ─────────────────────────────────────────────────────────────────────────
+    elif method == "bbse":
+        # ── Iterative Prior Correction (EM-style label shift correction) ──────
+        # Estimate true test prior by iteratively reweighting probs.
+        # Converges to the correct posterior under pure label shift.
+        w = y_prob.mean(axis=0) / (y_prior_train + 1e-12)
+        for _ in range(10):
+            adjusted   = y_prob * w[None, :]
+            adjusted  /= adjusted.sum(axis=1, keepdims=True) + 1e-12
+            p_test_est = adjusted.mean(axis=0)
+            w          = p_test_est / (y_prior_train + 1e-12)
+        corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+        # ─────────────────────────────────────────────────────────────────────
 
     else:
-        raise ValueError(f"Unknown METHOD: {method!r}. Choose: tabpfn | distpfn_t | attpfn")
+        raise ValueError(f"Unknown METHOD: {method!r}. Choose: tabpfn | distpfn_t | attpfn | bbse")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

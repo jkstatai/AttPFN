@@ -5,10 +5,12 @@ Stage 2: Load raw TabPFN probs from .pkl and apply METHOD correction.
 CPU only — runs in seconds per (beta, alpha, seed).
 
 SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
-  METHOD=tabpfn    sbatch --array=0-89 run_eval.sh
-  METHOD=distpfn_t sbatch --array=0-89 run_eval.sh
-  METHOD=attpfn    sbatch --array=0-89 run_eval.sh
-  METHOD=bbse      sbatch --array=0-89 run_eval.sh
+  METHOD=tabpfn     sbatch --array=0-89 run_eval.sh
+  METHOD=distpfn_t  sbatch --array=0-89 run_eval.sh
+  METHOD=attpfn     sbatch --array=0-89 run_eval.sh
+  METHOD=bbse       sbatch --array=0-89 run_eval.sh
+  METHOD=cspe       sbatch --array=0-89 run_eval.sh
+  METHOD=reg_prior  sbatch --array=0-89 run_eval.sh
 
 Run eval_save_probs.py first to generate the .pkl files.
 """
@@ -52,7 +54,7 @@ with open(LOAD_PATH, 'rb') as f:
 print(f"Loaded {len(saved)} datasets from {LOAD_PATH}")
 
 
-# ── Helper functions — copied verbatim from eval_TABPFN_shift_O.py ────────────
+# ── Helper functions ──────────────────────────────────────────────────────────
 def cross_entropy(p, q, eps=1e-12):
     p = np.asarray(p)
     q = np.clip(q, eps, 1.0)
@@ -112,8 +114,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
 
     elif method == "bbse":
         # ── Iterative Prior Correction (EM-style label shift correction) ──────
-        # Estimate true test prior by iteratively reweighting probs.
-        # Converges to the correct posterior under pure label shift.
         w = y_prob.mean(axis=0) / (y_prior_train + 1e-12)
         for _ in range(10):
             adjusted   = y_prob * w[None, :]
@@ -123,10 +123,45 @@ def apply_correction(y_prob, y_train_np, attn, method):
         corrected  = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
+
+    elif method == "cspe":
+        # ── Confident Sample Prior Estimation ────────────────────────────────
+        # High-confidence predictions are approximately shift-invariant.
+        # Use only the top-30% most confident samples to estimate the test
+        # prior — breaks the circularity that hurts distpfn_t and bbse.
+        confidence = y_prob.max(axis=1)
+        threshold  = np.percentile(confidence, 70)  # top 30% most confident
+        mask_conf  = confidence >= threshold
+
+        if mask_conf.sum() >= n_classes:
+            pi_test = y_prob[mask_conf].mean(axis=0)
+        else:
+            pi_test = y_prob.mean(axis=0)  # fallback if too few confident
+
+        w          = pi_test / (y_prior_train + 1e-12)
+        corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "reg_prior":
+        # ── Regularized Prior Correction ──────────────────────────────────────
+        # distpfn_t and bbse fully trust their prior estimate — this can
+        # overcorrect when shift is large or estimate is noisy.
+        # Shrink the estimated test prior toward uniform as regularization.
+        lam        = 0.3  # shrinkage: 0 = full correction, 1 = no correction
+        pi_uniform = np.ones(n_classes) / n_classes
+        pi_test    = y_prob.mean(axis=0)
+        pi_reg     = (1 - lam) * pi_test + lam * pi_uniform
+        w          = pi_reg / (y_prior_train + 1e-12)
+        corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
         # ─────────────────────────────────────────────────────────────────────
 
     else:
-        raise ValueError(f"Unknown METHOD: {method!r}. Choose: tabpfn | distpfn_t | attpfn | bbse")
+        raise ValueError(
+            f"Unknown METHOD: {method!r}. "
+            "Choose: tabpfn | distpfn_t | attpfn | bbse | cspe | reg_prior")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=bbse       sbatch --array=0-89 run_eval.sh
   METHOD=cspe       sbatch --array=0-89 run_eval.sh
   METHOD=reg_prior  sbatch --array=0-89 run_eval.sh
+  METHOD=cal_prior  sbatch --array=0-89 run_eval.sh
 
 Run eval_save_probs.py first to generate the .pkl files.
 """
@@ -19,6 +20,7 @@ import os
 import pickle
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize_scalar
 from sklearn.metrics import roc_auc_score, log_loss, accuracy_score
 
 # ── adjust these imports to match your project layout ──────────────────────────
@@ -81,23 +83,18 @@ def apply_correction(y_prob, y_train_np, attn, method):
     y_prior_train = np.bincount(y_train_np.astype(int), minlength=n_classes) / len(y_train_np)
 
     if method == "tabpfn":
-        # No correction — return raw TabPFN output as-is
         return y_prob
 
     elif method == "distpfn_t":
-        # ── Exact logic from eval_TABPFN_shift_O.py ──────────────────────────
         P_test_avg = y_prob.mean(axis=0)
         tau        = cross_entropy(P_test_avg, y_prior_train)
         P_test_adj = softmax_temperature(P_test_avg, T=tau)
         adjusted   = (y_prob * P_test_adj) / (y_prior_train + 1e-8)
         return adjusted / adjusted.sum(axis=1, keepdims=True)
-        # ─────────────────────────────────────────────────────────────────────
 
     elif method == "attpfn":
-        # Label factor from estimated test prior vs train prior
         p_test_est   = y_prob.mean(axis=0)
         label_factor = p_test_est / (y_prior_train + 1e-12)
-        # Attention-based feature shift factor
         if attn is not None:
             feat_factor = np.zeros((y_prob.shape[0], n_classes))
             for c in range(n_classes):
@@ -113,7 +110,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "bbse":
-        # ── Iterative Prior Correction (EM-style label shift correction) ──────
         w = y_prob.mean(axis=0) / (y_prior_train + 1e-12)
         for _ in range(10):
             adjusted   = y_prob * w[None, :]
@@ -125,34 +121,56 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "cspe":
-        # ── Confident Sample Prior Estimation ────────────────────────────────
-        # High-confidence predictions are approximately shift-invariant.
-        # Use only the top-30% most confident samples to estimate the test
-        # prior — breaks the circularity that hurts distpfn_t and bbse.
         confidence = y_prob.max(axis=1)
-        threshold  = np.percentile(confidence, 70)  # top 30% most confident
+        threshold  = np.percentile(confidence, 70)
         mask_conf  = confidence >= threshold
-
         if mask_conf.sum() >= n_classes:
             pi_test = y_prob[mask_conf].mean(axis=0)
         else:
-            pi_test = y_prob.mean(axis=0)  # fallback if too few confident
-
+            pi_test = y_prob.mean(axis=0)
         w          = pi_test / (y_prior_train + 1e-12)
         corrected  = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
     elif method == "reg_prior":
-        # ── Regularized Prior Correction ──────────────────────────────────────
-        # distpfn_t and bbse fully trust their prior estimate — this can
-        # overcorrect when shift is large or estimate is noisy.
-        # Shrink the estimated test prior toward uniform as regularization.
-        lam        = 0.3  # shrinkage: 0 = full correction, 1 = no correction
+        lam        = 0.3
         pi_uniform = np.ones(n_classes) / n_classes
         pi_test    = y_prob.mean(axis=0)
         pi_reg     = (1 - lam) * pi_test + lam * pi_uniform
         w          = pi_reg / (y_prior_train + 1e-12)
+        corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "cal_prior":
+        # ── Calibration-Aware Prior Correction ───────────────────────────────
+        # Problem: TabPFN is overconfident under shift. All other methods use
+        # these overconfident probs to estimate the test prior → biased estimate.
+        # Fix: first find the temperature T that best calibrates the predictions
+        # (maximize entropy as proxy for calibration without labels), then
+        # estimate the prior from calibrated probs and correct.
+
+        # Step 1: find T that maximizes average predictive entropy (unsupervised)
+        log_p = np.log(np.clip(y_prob, 1e-12, 1.0))
+
+        def neg_avg_entropy(T):
+            p_cal = softmax_temperature(log_p, T)
+            entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
+            return -entropy.mean()  # minimize negative entropy
+
+        res   = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
+        T_opt = float(res.x)
+
+        # Step 2: recalibrate — soften overconfident predictions
+        y_prob_cal = softmax_temperature(log_p, T_opt)
+
+        # Step 3: estimate test prior from calibrated probs
+        pi_test = y_prob_cal.mean(axis=0)
+
+        # Step 4: apply prior correction to ORIGINAL probs (not calibrated)
+        # — calibration was only for prior estimation, not the final output
+        w          = pi_test / (y_prior_train + 1e-12)
         corrected  = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
@@ -161,7 +179,7 @@ def apply_correction(y_prob, y_train_np, attn, method):
     else:
         raise ValueError(
             f"Unknown METHOD: {method!r}. "
-            "Choose: tabpfn | distpfn_t | attpfn | bbse | cspe | reg_prior")
+            "Choose: tabpfn | distpfn_t | attpfn | bbse | cspe | reg_prior | cal_prior")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

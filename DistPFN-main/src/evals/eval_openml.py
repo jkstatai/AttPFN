@@ -17,6 +17,7 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=inverse_prior   sbatch --array=0-89 run_eval.sh
   METHOD=jcpe            sbatch --array=0-89 run_eval.sh
   METHOD=adapt_prior     sbatch --array=0-89 run_eval.sh
+  METHOD=flow_prior      sbatch --array=0-89 run_eval.sh
   METHOD=rad             sbatch --array=0-89 run_eval.sh
   METHOD=rad_single      sbatch --array=0-89 run_eval.sh
   METHOD=rad_shuffled    sbatch --array=0-89 run_eval.sh
@@ -81,9 +82,8 @@ def softmax_temperature(p, T=1.0):
 
 
 def fit_gmm_1d(x, n_iter=50):
-    """Fit a 2-component 1D Gaussian mixture via EM. Returns (mu, sigma, pi) each length 2."""
+    """Fit a 2-component 1D Gaussian mixture via EM."""
     x = np.asarray(x, dtype=np.float64)
-    # init: split at median
     med = np.median(x)
     mu    = np.array([x[x <= med].mean() if (x <= med).any() else x.min(),
                       x[x >  med].mean() if (x >  med).any() else x.max()])
@@ -92,7 +92,6 @@ def fit_gmm_1d(x, n_iter=50):
     pi    = np.array([0.5, 0.5])
 
     for _ in range(n_iter):
-        # E-step
         def gauss(xi, m, s):
             return np.exp(-0.5 * ((xi - m) / s) ** 2) / (s * np.sqrt(2 * np.pi) + 1e-12)
         r0 = pi[0] * gauss(x, mu[0], sigma[0])
@@ -100,10 +99,8 @@ def fit_gmm_1d(x, n_iter=50):
         denom = r0 + r1 + 1e-12
         r0 /= denom
         r1 /= denom
-
-        # M-step
         for k, r in enumerate([r0, r1]):
-            rsum = r.sum() + 1e-12
+            rsum     = r.sum() + 1e-12
             mu[k]    = (r * x).sum() / rsum
             sigma[k] = np.sqrt((r * (x - mu[k]) ** 2).sum() / rsum) + 1e-6
             pi[k]    = rsum / len(x)
@@ -233,68 +230,119 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "adapt_prior":
-        # ── Instance-Adaptive Calibration + Prior Correction ─────────────────
-        # Feature shift (Gaussian noise on X) inflates prediction entropy
-        # non-uniformly: some test points are hit harder than others.
-        # cal_prior applies one global temperature T to everyone — wrong.
-        #
-        # adapt_prior fits a 2-component GMM on the per-sample entropy
-        # distribution to identify which samples are "clean" (low entropy,
-        # confident) vs "noisy" (high entropy, feature-shift-corrupted).
-        # Each sample gets its own temperature T_i proportional to how
-        # likely it belongs to the noisy component. This gives a better
-        # calibrated distribution → better π_test estimate → better correction.
-        #
-        # Under no feature shift (alpha=0), both GMM components collapse
-        # to the same region and T_i ≈ 1 for all samples → reduces to
-        # standard prior correction (graceful degradation).
-        # ─────────────────────────────────────────────────────────────────────
-        log_p = np.log(np.clip(y_prob, 1e-12, 1.0))
-
-        # Per-sample entropy of raw predictions
-        entropy = -(y_prob * log_p).sum(axis=1)   # shape (n_test,)
-        H_max   = np.log(n_classes)                # max possible entropy
+        log_p   = np.log(np.clip(y_prob, 1e-12, 1.0))
+        entropy = -(y_prob * log_p).sum(axis=1)
 
         if len(entropy) < 10 or entropy.std() < 1e-6:
-            # Too few samples or all identical — fall back to cal_prior
             return apply_correction(y_prob, y_train_np, attn, "cal_prior")
 
-        # Fit 2-component GMM on entropy values
         mu, sigma, pi_mix = fit_gmm_1d(entropy)
-
-        # Component 0 = low entropy (clean), Component 1 = high entropy (noisy)
-        # Ensure component ordering: mu[0] <= mu[1]
         if mu[0] > mu[1]:
-            mu    = mu[::-1]
-            sigma = sigma[::-1]
-            pi_mix = pi_mix[::-1]
+            mu, sigma, pi_mix = mu[::-1], sigma[::-1], pi_mix[::-1]
 
-        # P(noisy | H_i) via Bayes
         def gauss(x, m, s):
             return np.exp(-0.5 * ((x - m) / s) ** 2) / (s * np.sqrt(2 * np.pi) + 1e-12)
 
-        p_noisy = pi_mix[1] * gauss(entropy, mu[1], sigma[1])
-        p_clean = pi_mix[0] * gauss(entropy, mu[0], sigma[0])
-        prob_noisy = p_noisy / (p_noisy + p_clean + 1e-12)   # shape (n_test,)
+        p_noisy    = pi_mix[1] * gauss(entropy, mu[1], sigma[1])
+        p_clean    = pi_mix[0] * gauss(entropy, mu[0], sigma[0])
+        prob_noisy = p_noisy / (p_noisy + p_clean + 1e-12)
 
-        # Per-sample temperature: T_i in [1, T_max]
-        # gamma controls max correction strength
         gamma = float(os.environ.get("ADAPT_GAMMA", "10.0"))
-        T_i   = 1.0 + gamma * prob_noisy   # shape (n_test,)
+        T_i   = 1.0 + gamma * prob_noisy
 
-        # Per-sample calibration
-        # log_p shape: (n_test, n_classes); T_i shape: (n_test,)
         log_p_scaled = log_p / T_i[:, None]
         log_p_scaled = log_p_scaled - log_p_scaled.max(axis=1, keepdims=True)
         exp_p        = np.exp(log_p_scaled)
         y_prob_cal   = exp_p / exp_p.sum(axis=1, keepdims=True)
 
-        # Estimate π_test from adaptively calibrated probs
-        pi_test = y_prob_cal.mean(axis=0)
-
-        # Apply prior correction to ORIGINAL probs
+        pi_test    = y_prob_cal.mean(axis=0)
         w          = pi_test / (y_prior_train + 1e-12)
         corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "flow_prior":
+        # ── Gradient-Flow Feature-Shift Denoising + Prior Correction ─────────
+        #
+        # Motivation:
+        #   Gaussian feature noise pushes TabPFN predictions toward the
+        #   simplex center — it inflates entropy. This is not uniform
+        #   miscalibration (which temperature scaling fixes globally);
+        #   it is a structured distortion of the probability simplex.
+        #
+        # Model:
+        #   Under small isotropic Gaussian noise on x, the noisy prediction
+        #   p_noisy is related to the clean prediction p_clean by a
+        #   gradient flow on the simplex driven by the Fisher score:
+        #
+        #     p_noisy ≈ p_clean + δ · ∇_p H(p_clean)
+        #
+        #   where H is Shannon entropy and δ ∝ α² (noise variance).
+        #   Inverting this flow to first order gives:
+        #
+        #     p_clean ≈ p_noisy - δ · ∇_p H(p_noisy)
+        #             ∝ p_noisy^(1 + ε)     [Tsallis sharpening]
+        #
+        #   because ∇_p H(p) = -(1 + log p), so subtracting it from
+        #   log p_noisy gives (1+ε)·log p_noisy up to a constant.
+        #
+        # Self-supervised ε selection:
+        #   Under zero label shift, the sharpened mean should match
+        #   π_train. We find ε* by minimizing:
+        #
+        #     KL(π_train || mean(sharpen(y_prob, ε)))
+        #
+        #   This uses only y_prob and y_prior_train — no labels needed.
+        #   When label shift is also present, ε* undershoots (good: it
+        #   only partially corrects feature shift, leaving label shift
+        #   correction to the subsequent cal_prior step).
+        #
+        # Pipeline:
+        #   1. Tsallis-sharpen y_prob with ε* → undo feature-shift inflation
+        #   2. Run cal_prior entropy maximization on sharpened probs
+        #      → estimate π_test (handles label shift)
+        #   3. Apply prior correction to ORIGINAL y_prob
+        #      → final corrected predictions
+        # ─────────────────────────────────────────────────────────────────────
+
+        p = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
+
+        # Step 1: find ε* via self-supervised KL minimization
+        def kl_train(eps):
+            p_sharp = p ** (1.0 + eps)
+            p_sharp /= p_sharp.sum(axis=1, keepdims=True) + 1e-12
+            p_mean   = p_sharp.mean(axis=0)
+            # KL(π_train || p_mean)
+            return np.sum(
+                y_prior_train * np.log(
+                    (y_prior_train + 1e-12) / (p_mean + 1e-12)
+                )
+            )
+
+        res = minimize_scalar(kl_train, bounds=(0.0, 10.0), method='bounded')
+        eps = float(res.x)
+
+        # Step 2: Tsallis sharpen — invert the entropy-inflating flow
+        p_sharp = p ** (1.0 + eps)
+        p_sharp /= p_sharp.sum(axis=1, keepdims=True) + 1e-12
+
+        # Step 3: cal_prior entropy maximization on sharpened probs
+        # → estimates π_test under label shift
+        log_p_sharp = np.log(np.clip(p_sharp, 1e-12, 1.0))
+
+        def neg_avg_entropy(T):
+            p_cal   = softmax_temperature(log_p_sharp, T)
+            entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
+            return -entropy.mean()
+
+        res2  = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
+        T_opt = float(res2.x)
+        p_cal = softmax_temperature(log_p_sharp, T_opt)
+
+        # Step 4: estimate π_test and correct ORIGINAL probs
+        pi_test   = p_cal.mean(axis=0)
+        w         = pi_test / (y_prior_train + 1e-12)
+        corrected = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
         # ─────────────────────────────────────────────────────────────────────
@@ -498,7 +546,7 @@ def apply_correction(y_prob, y_train_np, attn, method):
             f"Unknown METHOD: {method!r}. "
             "Choose: tabpfn | distpfn | distpfn_t | attpfn | bbse | cspe | "
             "reg_prior | inverse_prior | cal_prior | cal_prior_fast | jcpe | "
-            "adapt_prior | rad | rad_single | rad_shuffled")
+            "adapt_prior | flow_prior | rad | rad_single | rad_shuffled")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

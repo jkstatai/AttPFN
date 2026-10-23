@@ -5,14 +5,20 @@ Stage 2: Load raw TabPFN probs from .pkl and apply METHOD correction.
 CPU only — runs in seconds per (beta, alpha, seed).
 
 SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
-  METHOD=tabpfn     sbatch --array=0-89 run_eval.sh
-  METHOD=distpfn_t  sbatch --array=0-89 run_eval.sh
-  METHOD=attpfn     sbatch --array=0-89 run_eval.sh
-  METHOD=bbse       sbatch --array=0-89 run_eval.sh
-  METHOD=cspe       sbatch --array=0-89 run_eval.sh
-  METHOD=reg_prior  sbatch --array=0-89 run_eval.sh
-  METHOD=cal_prior  sbatch --array=0-89 run_eval.sh
-  METHOD=jcpe       sbatch --array=0-89 run_eval.sh
+  METHOD=tabpfn          sbatch --array=0-89 run_eval.sh
+  METHOD=distpfn_t       sbatch --array=0-89 run_eval.sh
+  METHOD=distpfn         sbatch --array=0-89 run_eval.sh
+  METHOD=attpfn          sbatch --array=0-89 run_eval.sh
+  METHOD=bbse            sbatch --array=0-89 run_eval.sh
+  METHOD=cspe            sbatch --array=0-89 run_eval.sh
+  METHOD=reg_prior       sbatch --array=0-89 run_eval.sh
+  METHOD=cal_prior       sbatch --array=0-89 run_eval.sh
+  METHOD=cal_prior_fast  sbatch --array=0-89 run_eval.sh
+  METHOD=inverse_prior   sbatch --array=0-89 run_eval.sh
+  METHOD=jcpe            sbatch --array=0-89 run_eval.sh
+  METHOD=rad             sbatch --array=0-89 run_eval.sh
+  METHOD=rad_single      sbatch --array=0-89 run_eval.sh
+  METHOD=rad_shuffled    sbatch --array=0-89 run_eval.sh
 
 Run eval_save_probs.py first to generate the .pkl files.
 """
@@ -24,14 +30,11 @@ import pandas as pd
 from scipy.optimize import minimize_scalar
 from sklearn.metrics import roc_auc_score, log_loss, accuracy_score
 
-# ── adjust these imports to match your project layout ──────────────────────────
 from .. import BASE_DIR, OPENML_LIST
-# ──────────────────────────────────────────────────────────────────────────────
 
 METHOD = os.environ.get("METHOD", "attpfn")
 print(f"METHOD={METHOD}")
 
-# ── Shift grid (must match eval_save_probs.py exactly) ───────────────────────
 betas  = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0]
 alphas = [0.0, 1.0, 2.0]
 seeds  = [2025, 2026, 2027, 2028, 2029]
@@ -43,7 +46,6 @@ SEED    = seeds[task_id // (len(betas) * len(alphas))]
 
 print(f"Task ID: {task_id} | beta={beta} | alpha={ALPHA} | SEED={SEED}")
 
-# ── Load saved probs ──────────────────────────────────────────────────────────
 PROBS_DIR = os.path.join(BASE_DIR, 'data/probs')
 LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}.pkl')
 
@@ -75,7 +77,6 @@ def softmax_temperature(p, T=1.0):
     p = p - np.max(p, axis=-1, keepdims=True)
     exp_p = np.exp(p)
     return exp_p / np.sum(exp_p, axis=-1, keepdims=True)
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def apply_correction(y_prob, y_train_np, attn, method):
@@ -92,6 +93,13 @@ def apply_correction(y_prob, y_train_np, attn, method):
         P_test_adj = softmax_temperature(P_test_avg, T=tau)
         adjusted   = (y_prob * P_test_adj) / (y_prior_train + 1e-8)
         return adjusted / adjusted.sum(axis=1, keepdims=True)
+
+    elif method == "distpfn":
+        # Untempered batch-prior correction
+        pi_test   = y_prob.mean(axis=0)
+        corrected = y_prob * (pi_test / (y_prior_train + 1e-12))[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True)
+        return corrected
 
     elif method == "attpfn":
         p_test_est   = y_prob.mean(axis=0)
@@ -144,6 +152,12 @@ def apply_correction(y_prob, y_train_np, attn, method):
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
+    elif method == "inverse_prior":
+        # Uniform-target-prior control
+        corrected = y_prob.astype(np.float64) / (y_prior_train[None, :] + 1e-12)
+        corrected /= corrected.sum(axis=1, keepdims=True)
+        return corrected
+
     elif method == "cal_prior":
         log_p = np.log(np.clip(y_prob, 1e-12, 1.0))
 
@@ -161,19 +175,20 @@ def apply_correction(y_prob, y_train_np, attn, method):
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
+    elif method == "cal_prior_fast":
+        # Explicit T=20 version — skips optimization, nearly identical result
+        log_p   = np.log(np.clip(y_prob.astype(np.float64), 1e-12, 1.0))
+        pi_test = softmax_temperature(log_p, T=20.0).mean(axis=0)
+        corrected = y_prob * (pi_test / (y_prior_train + 1e-12))[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True)
+        return corrected
+
     elif method == "jcpe":
-        # ── Joint Calibration and Prior Estimation ────────────────────────────
-        # cal_prior finds T then estimates π_test separately — two decoupled steps.
-        # JCPE jointly optimizes T and π_test via alternating minimization:
-        #   E-step: given T, estimate π_test = mean(softmax(log_p / T))
-        #   M-step: given π_test, find T that minimizes KL(π_test || mean(softmax(log_p / T)))
-        # This finds the (T, π_test) pair that are mutually consistent —
-        # neither overfit to the other — and converges in ~5 iterations.
+        # Joint Calibration + Prior Estimation
         log_p  = np.log(np.clip(y_prob, 1e-12, 1.0))
-        pi_est = y_prob.mean(axis=0)  # initialize with raw mean
+        pi_est = y_prob.mean(axis=0)
 
         for _ in range(5):
-            # M-step: find T that makes calibrated mean match current pi_est
             def kl_loss(T):
                 p_cal  = softmax_temperature(log_p, T)
                 p_mean = p_cal.mean(axis=0)
@@ -181,22 +196,216 @@ def apply_correction(y_prob, y_train_np, attn, method):
 
             res   = minimize_scalar(kl_loss, bounds=(0.1, 20.0), method='bounded')
             T_opt = float(res.x)
-
-            # E-step: update pi_est from calibrated probs at new T
             p_cal  = softmax_temperature(log_p, T_opt)
             pi_est = p_cal.mean(axis=0)
 
-        # Apply prior correction to original probs using jointly estimated prior
         w          = pi_est / (y_prior_train + 1e-12)
         corrected  = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
-        # ─────────────────────────────────────────────────────────────────────
+
+    elif method in ("rad", "rad_single", "rad_shuffled"):
+        # ── Residual Attention Diffusion ─────────────────────────────────────
+        from scipy import sparse
+        from sklearn.neighbors import NearestNeighbors
+
+        strength       = float(os.environ.get("RAD_STRENGTH", "0.5"))
+        k              = int(os.environ.get("RAD_K", "15"))
+        projection_dim = int(os.environ.get("RAD_PROJECTION", "64"))
+        geometry_tol   = 1e-7
+
+        if not np.isfinite(strength) or strength < 0:
+            raise ValueError("RAD_STRENGTH must be finite and nonneg.")
+        if k < 1 or projection_dim < 1:
+            raise ValueError("RAD_K and RAD_PROJECTION must be positive.")
+
+        p      = np.asarray(y_prob, dtype=np.float64)
+        labels = np.asarray(y_train_np)
+
+        if p.ndim != 2 or len(p) == 0 or p.shape[1] < 2:
+            raise ValueError("RAD requires nonempty (n_test, n_classes>=2) probs.")
+        if not np.all(np.isfinite(p)) or np.any(p < 0) or np.any(p > 1):
+            raise ValueError("Invalid cached probabilities.")
+        if not np.allclose(p.sum(axis=1), 1.0, atol=1e-6, rtol=0):
+            raise ValueError("Cached probability rows must sum to one.")
+        if (labels.ndim != 1 or labels.size == 0
+                or not np.all(np.isfinite(labels))
+                or np.any(labels != np.floor(labels))):
+            raise ValueError("Training labels must be a nonempty integer vector.")
+
+        labels = labels.astype(np.int64)
+
+        if np.any(labels < 0) or np.any(labels >= n_classes):
+            raise ValueError("Labels must be 0,...,C-1 in probability-column order.")
+        if np.any(np.bincount(labels, minlength=n_classes) == 0):
+            raise ValueError("Every probability column needs a represented source class.")
+
+        p = p / p.sum(axis=1, keepdims=True)
+
+        # Anchor: cal_prior correction as starting point
+        base = apply_correction(p, labels, None, "cal_prior")
+        base = np.asarray(base, dtype=np.float64)
+        base /= base.sum(axis=1, keepdims=True)
+
+        def fallback(reason):
+            print(f"  {method}: cal_prior fallback ({reason})")
+            return base.copy()
+
+        if attn is None:
+            return fallback("missing attention")
+
+        A = np.asarray(attn, dtype=np.float64)
+
+        if A.shape != (len(p), len(labels)):
+            raise ValueError("Attention must have shape (n_test, n_train).")
+        if not np.all(np.isfinite(A)) or np.any(A < 0):
+            raise ValueError("Attention must be finite and nonneg.")
+
+        row_mass = A.sum(axis=1, keepdims=True)
+        if not np.all(np.isfinite(row_mass)) or np.any(row_mass <= 0):
+            raise ValueError("Every attention row must have positive finite mass.")
+
+        A = A / row_mass
+
+        if strength == 0 or len(p) < 2:
+            return fallback("zero strength or fewer than two test observations")
+        if len(p) > 5000:
+            raise ValueError("This graph implementation supports at most 5000 test rows.")
+
+        child_seeds = np.random.SeedSequence(int(SEED)).spawn(4)
+        blocks      = [np.flatnonzero(labels == c) for c in range(n_classes)]
+
+        if method == "rad_shuffled":
+            rng_shuffle = np.random.default_rng(child_seeds[1])
+            A = A.copy()
+            for columns in blocks:
+                for i in range(len(A)):
+                    A[i, columns] = rng_shuffle.permutation(A[i, columns])
+
+        if method == "rad_single":
+            views = [[columns for columns in blocks if len(columns) >= 2]]
+        else:
+            rng_split = np.random.default_rng(child_seeds[0])
+            left, right = [], []
+            for columns in blocks:
+                if len(columns) >= 4:
+                    shuffled = rng_split.permutation(columns)
+                    left.append(shuffled[::2])
+                    right.append(shuffled[1::2])
+            views = [left, right]
+
+        if not views[0]:
+            return fallback("too few source observations per class")
+
+        def build_graph(column_blocks, rng):
+            features = []
+            for columns in column_blocks:
+                block  = A[:, columns]
+                mass   = block.sum(axis=1, keepdims=True)
+                active = mass[:, 0] > 0
+
+                conditional = np.full(block.shape, 1.0 / len(columns))
+                np.divide(block, mass, out=conditional, where=mass > 0)
+                conditional = 0.95 * conditional + 0.05 / len(columns)
+
+                root     = np.sqrt(conditional)
+                residual = root - root.mean(axis=0, keepdims=True)
+                residual[~active] = 0.0
+                features.append(residual)
+
+            R     = np.concatenate(features, axis=1) / np.sqrt(len(features))
+            empty = sparse.csr_matrix((len(p), len(p)), dtype=np.float64)
+
+            if np.linalg.norm(R, axis=1).max() <= geometry_tol:
+                return empty
+
+            if R.shape[1] > projection_dim:
+                projection = rng.normal(size=(R.shape[1], projection_dim))
+                R = R @ (projection / np.sqrt(projection_dim))
+
+            norms       = np.linalg.norm(R, axis=1)
+            active_rows = np.flatnonzero(norms > geometry_tol)
+
+            if len(active_rows) < 2:
+                return empty
+
+            Z         = R[active_rows] / norms[active_rows, None]
+            neighbors = NearestNeighbors(
+                n_neighbors=min(k + 1, len(active_rows)),
+                metric="cosine", algorithm="brute", n_jobs=1,
+            ).fit(Z)
+            distances, indices = neighbors.kneighbors(Z)
+
+            rows_out, cols_out, weights = [], [], []
+            for local_i, global_i in enumerate(active_rows):
+                accepted = 0
+                for distance, local_j in zip(distances[local_i], indices[local_i]):
+                    if local_i == local_j:
+                        continue
+                    similarity = float(np.clip(1.0 - distance, 0.0, 1.0))
+                    if similarity <= 0:
+                        continue
+                    rows_out.append(int(global_i))
+                    cols_out.append(int(active_rows[local_j]))
+                    weights.append(similarity ** 2)
+                    accepted += 1
+                    if accepted == k:
+                        break
+
+            directed = sparse.csr_matrix(
+                (weights, (rows_out, cols_out)), shape=(len(p), len(p))
+            )
+            graph = directed.minimum(directed.T).tocsr()
+            graph.setdiag(0.0)
+            graph.eliminate_zeros()
+            return ((graph + graph.T) * 0.5).tocsr()
+
+        graphs = [
+            build_graph(view, np.random.default_rng(child_seeds[2 + j]))
+            for j, view in enumerate(views)
+        ]
+
+        W = graphs[0]
+        if len(graphs) == 2:
+            W = graphs[0].multiply(graphs[1]).tocsr()
+            W.data = np.sqrt(W.data)
+            W.eliminate_zeros()
+
+        degree = np.asarray(W.sum(axis=1)).ravel()
+        dmax   = float(degree.max())
+
+        if dmax <= 0:
+            return fallback("no usable attention-neighbor edges")
+
+        transition = (
+            W / dmax + sparse.diags(1.0 - degree / dmax)
+        ).tocsr()
+
+        corrected = base.copy()
+        converged = False
+        for iteration in range(100):
+            updated = (base + strength * (transition @ corrected)) / (1.0 + strength)
+            change  = np.max(np.abs(updated - corrected))
+            corrected = updated
+            if change <= 1e-10:
+                converged = True
+                break
+
+        changed  = np.mean(corrected.argmax(axis=1) != base.argmax(axis=1))
+        coverage = np.mean(degree > 0)
+        print(
+            f"  {method}: edges={W.nnz // 2}, coverage={coverage:.3f}, "
+            f"label_changes={changed:.3f}, iterations={iteration + 1}, "
+            f"converged={converged}"
+        )
+        return corrected
 
     else:
         raise ValueError(
             f"Unknown METHOD: {method!r}. "
-            "Choose: tabpfn | distpfn_t | attpfn | bbse | cspe | reg_prior | cal_prior | jcpe")
+            "Choose: tabpfn | distpfn | distpfn_t | attpfn | bbse | cspe | "
+            "reg_prior | inverse_prior | cal_prior | cal_prior_fast | jcpe | "
+            "rad | rad_single | rad_shuffled")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

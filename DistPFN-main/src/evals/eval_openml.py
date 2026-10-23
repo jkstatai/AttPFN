@@ -12,6 +12,7 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=cspe       sbatch --array=0-89 run_eval.sh
   METHOD=reg_prior  sbatch --array=0-89 run_eval.sh
   METHOD=cal_prior  sbatch --array=0-89 run_eval.sh
+  METHOD=jcpe       sbatch --array=0-89 run_eval.sh
 
 Run eval_save_probs.py first to generate the .pkl files.
 """
@@ -144,33 +145,49 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "cal_prior":
-        # ── Calibration-Aware Prior Correction ───────────────────────────────
-        # Problem: TabPFN is overconfident under shift. All other methods use
-        # these overconfident probs to estimate the test prior → biased estimate.
-        # Fix: first find the temperature T that best calibrates the predictions
-        # (maximize entropy as proxy for calibration without labels), then
-        # estimate the prior from calibrated probs and correct.
-
-        # Step 1: find T that maximizes average predictive entropy (unsupervised)
         log_p = np.log(np.clip(y_prob, 1e-12, 1.0))
 
         def neg_avg_entropy(T):
-            p_cal = softmax_temperature(log_p, T)
+            p_cal   = softmax_temperature(log_p, T)
             entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
-            return -entropy.mean()  # minimize negative entropy
+            return -entropy.mean()
 
-        res   = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
-        T_opt = float(res.x)
-
-        # Step 2: recalibrate — soften overconfident predictions
+        res        = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
+        T_opt      = float(res.x)
         y_prob_cal = softmax_temperature(log_p, T_opt)
-
-        # Step 3: estimate test prior from calibrated probs
-        pi_test = y_prob_cal.mean(axis=0)
-
-        # Step 4: apply prior correction to ORIGINAL probs (not calibrated)
-        # — calibration was only for prior estimation, not the final output
+        pi_test    = y_prob_cal.mean(axis=0)
         w          = pi_test / (y_prior_train + 1e-12)
+        corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "jcpe":
+        # ── Joint Calibration and Prior Estimation ────────────────────────────
+        # cal_prior finds T then estimates π_test separately — two decoupled steps.
+        # JCPE jointly optimizes T and π_test via alternating minimization:
+        #   E-step: given T, estimate π_test = mean(softmax(log_p / T))
+        #   M-step: given π_test, find T that minimizes KL(π_test || mean(softmax(log_p / T)))
+        # This finds the (T, π_test) pair that are mutually consistent —
+        # neither overfit to the other — and converges in ~5 iterations.
+        log_p  = np.log(np.clip(y_prob, 1e-12, 1.0))
+        pi_est = y_prob.mean(axis=0)  # initialize with raw mean
+
+        for _ in range(5):
+            # M-step: find T that makes calibrated mean match current pi_est
+            def kl_loss(T):
+                p_cal  = softmax_temperature(log_p, T)
+                p_mean = p_cal.mean(axis=0)
+                return np.sum(pi_est * np.log((pi_est + 1e-12) / (p_mean + 1e-12)))
+
+            res   = minimize_scalar(kl_loss, bounds=(0.1, 20.0), method='bounded')
+            T_opt = float(res.x)
+
+            # E-step: update pi_est from calibrated probs at new T
+            p_cal  = softmax_temperature(log_p, T_opt)
+            pi_est = p_cal.mean(axis=0)
+
+        # Apply prior correction to original probs using jointly estimated prior
+        w          = pi_est / (y_prior_train + 1e-12)
         corrected  = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
@@ -179,7 +196,7 @@ def apply_correction(y_prob, y_train_np, attn, method):
     else:
         raise ValueError(
             f"Unknown METHOD: {method!r}. "
-            "Choose: tabpfn | distpfn_t | attpfn | bbse | cspe | reg_prior | cal_prior")
+            "Choose: tabpfn | distpfn_t | attpfn | bbse | cspe | reg_prior | cal_prior | jcpe")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

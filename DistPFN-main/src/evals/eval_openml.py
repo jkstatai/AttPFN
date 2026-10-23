@@ -16,6 +16,7 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=cal_prior_fast  sbatch --array=0-89 run_eval.sh
   METHOD=inverse_prior   sbatch --array=0-89 run_eval.sh
   METHOD=jcpe            sbatch --array=0-89 run_eval.sh
+  METHOD=adapt_prior     sbatch --array=0-89 run_eval.sh
   METHOD=rad             sbatch --array=0-89 run_eval.sh
   METHOD=rad_single      sbatch --array=0-89 run_eval.sh
   METHOD=rad_shuffled    sbatch --array=0-89 run_eval.sh
@@ -79,6 +80,37 @@ def softmax_temperature(p, T=1.0):
     return exp_p / np.sum(exp_p, axis=-1, keepdims=True)
 
 
+def fit_gmm_1d(x, n_iter=50):
+    """Fit a 2-component 1D Gaussian mixture via EM. Returns (mu, sigma, pi) each length 2."""
+    x = np.asarray(x, dtype=np.float64)
+    # init: split at median
+    med = np.median(x)
+    mu    = np.array([x[x <= med].mean() if (x <= med).any() else x.min(),
+                      x[x >  med].mean() if (x >  med).any() else x.max()])
+    sigma = np.array([x[x <= med].std() + 1e-6 if (x <= med).any() else 1.0,
+                      x[x >  med].std() + 1e-6 if (x >  med).any() else 1.0])
+    pi    = np.array([0.5, 0.5])
+
+    for _ in range(n_iter):
+        # E-step
+        def gauss(xi, m, s):
+            return np.exp(-0.5 * ((xi - m) / s) ** 2) / (s * np.sqrt(2 * np.pi) + 1e-12)
+        r0 = pi[0] * gauss(x, mu[0], sigma[0])
+        r1 = pi[1] * gauss(x, mu[1], sigma[1])
+        denom = r0 + r1 + 1e-12
+        r0 /= denom
+        r1 /= denom
+
+        # M-step
+        for k, r in enumerate([r0, r1]):
+            rsum = r.sum() + 1e-12
+            mu[k]    = (r * x).sum() / rsum
+            sigma[k] = np.sqrt((r * (x - mu[k]) ** 2).sum() / rsum) + 1e-6
+            pi[k]    = rsum / len(x)
+
+    return mu, sigma, pi
+
+
 def apply_correction(y_prob, y_train_np, attn, method):
     """Apply METHOD correction to raw TabPFN probs. Returns corrected probs."""
     n_classes     = y_prob.shape[1]
@@ -95,7 +127,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return adjusted / adjusted.sum(axis=1, keepdims=True)
 
     elif method == "distpfn":
-        # Untempered batch-prior correction
         pi_test   = y_prob.mean(axis=0)
         corrected = y_prob * (pi_test / (y_prior_train + 1e-12))[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True)
@@ -153,7 +184,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "inverse_prior":
-        # Uniform-target-prior control
         corrected = y_prob.astype(np.float64) / (y_prior_train[None, :] + 1e-12)
         corrected /= corrected.sum(axis=1, keepdims=True)
         return corrected
@@ -176,7 +206,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "cal_prior_fast":
-        # Explicit T=20 version — skips optimization, nearly identical result
         log_p   = np.log(np.clip(y_prob.astype(np.float64), 1e-12, 1.0))
         pi_test = softmax_temperature(log_p, T=20.0).mean(axis=0)
         corrected = y_prob * (pi_test / (y_prior_train + 1e-12))[None, :]
@@ -184,7 +213,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "jcpe":
-        # Joint Calibration + Prior Estimation
         log_p  = np.log(np.clip(y_prob, 1e-12, 1.0))
         pi_est = y_prob.mean(axis=0)
 
@@ -194,8 +222,8 @@ def apply_correction(y_prob, y_train_np, attn, method):
                 p_mean = p_cal.mean(axis=0)
                 return np.sum(pi_est * np.log((pi_est + 1e-12) / (p_mean + 1e-12)))
 
-            res   = minimize_scalar(kl_loss, bounds=(0.1, 20.0), method='bounded')
-            T_opt = float(res.x)
+            res    = minimize_scalar(kl_loss, bounds=(0.1, 20.0), method='bounded')
+            T_opt  = float(res.x)
             p_cal  = softmax_temperature(log_p, T_opt)
             pi_est = p_cal.mean(axis=0)
 
@@ -204,8 +232,74 @@ def apply_correction(y_prob, y_train_np, attn, method):
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
+    elif method == "adapt_prior":
+        # ── Instance-Adaptive Calibration + Prior Correction ─────────────────
+        # Feature shift (Gaussian noise on X) inflates prediction entropy
+        # non-uniformly: some test points are hit harder than others.
+        # cal_prior applies one global temperature T to everyone — wrong.
+        #
+        # adapt_prior fits a 2-component GMM on the per-sample entropy
+        # distribution to identify which samples are "clean" (low entropy,
+        # confident) vs "noisy" (high entropy, feature-shift-corrupted).
+        # Each sample gets its own temperature T_i proportional to how
+        # likely it belongs to the noisy component. This gives a better
+        # calibrated distribution → better π_test estimate → better correction.
+        #
+        # Under no feature shift (alpha=0), both GMM components collapse
+        # to the same region and T_i ≈ 1 for all samples → reduces to
+        # standard prior correction (graceful degradation).
+        # ─────────────────────────────────────────────────────────────────────
+        log_p = np.log(np.clip(y_prob, 1e-12, 1.0))
+
+        # Per-sample entropy of raw predictions
+        entropy = -(y_prob * log_p).sum(axis=1)   # shape (n_test,)
+        H_max   = np.log(n_classes)                # max possible entropy
+
+        if len(entropy) < 10 or entropy.std() < 1e-6:
+            # Too few samples or all identical — fall back to cal_prior
+            return apply_correction(y_prob, y_train_np, attn, "cal_prior")
+
+        # Fit 2-component GMM on entropy values
+        mu, sigma, pi_mix = fit_gmm_1d(entropy)
+
+        # Component 0 = low entropy (clean), Component 1 = high entropy (noisy)
+        # Ensure component ordering: mu[0] <= mu[1]
+        if mu[0] > mu[1]:
+            mu    = mu[::-1]
+            sigma = sigma[::-1]
+            pi_mix = pi_mix[::-1]
+
+        # P(noisy | H_i) via Bayes
+        def gauss(x, m, s):
+            return np.exp(-0.5 * ((x - m) / s) ** 2) / (s * np.sqrt(2 * np.pi) + 1e-12)
+
+        p_noisy = pi_mix[1] * gauss(entropy, mu[1], sigma[1])
+        p_clean = pi_mix[0] * gauss(entropy, mu[0], sigma[0])
+        prob_noisy = p_noisy / (p_noisy + p_clean + 1e-12)   # shape (n_test,)
+
+        # Per-sample temperature: T_i in [1, T_max]
+        # gamma controls max correction strength
+        gamma = float(os.environ.get("ADAPT_GAMMA", "10.0"))
+        T_i   = 1.0 + gamma * prob_noisy   # shape (n_test,)
+
+        # Per-sample calibration
+        # log_p shape: (n_test, n_classes); T_i shape: (n_test,)
+        log_p_scaled = log_p / T_i[:, None]
+        log_p_scaled = log_p_scaled - log_p_scaled.max(axis=1, keepdims=True)
+        exp_p        = np.exp(log_p_scaled)
+        y_prob_cal   = exp_p / exp_p.sum(axis=1, keepdims=True)
+
+        # Estimate π_test from adaptively calibrated probs
+        pi_test = y_prob_cal.mean(axis=0)
+
+        # Apply prior correction to ORIGINAL probs
+        w          = pi_test / (y_prior_train + 1e-12)
+        corrected  = y_prob * w[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+        # ─────────────────────────────────────────────────────────────────────
+
     elif method in ("rad", "rad_single", "rad_shuffled"):
-        # ── Residual Attention Diffusion ─────────────────────────────────────
         from scipy import sparse
         from sklearn.neighbors import NearestNeighbors
 
@@ -242,7 +336,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
 
         p = p / p.sum(axis=1, keepdims=True)
 
-        # Anchor: cal_prior correction as starting point
         base = apply_correction(p, labels, None, "cal_prior")
         base = np.asarray(base, dtype=np.float64)
         base /= base.sum(axis=1, keepdims=True)
@@ -405,7 +498,7 @@ def apply_correction(y_prob, y_train_np, attn, method):
             f"Unknown METHOD: {method!r}. "
             "Choose: tabpfn | distpfn | distpfn_t | attpfn | bbse | cspe | "
             "reg_prior | inverse_prior | cal_prior | cal_prior_fast | jcpe | "
-            "rad | rad_single | rad_shuffled")
+            "adapt_prior | rad | rad_single | rad_shuffled")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

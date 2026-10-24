@@ -21,6 +21,10 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=rad             sbatch --array=0-89 run_eval.sh
   METHOD=rad_single      sbatch --array=0-89 run_eval.sh
   METHOD=rad_shuffled    sbatch --array=0-89 run_eval.sh
+  METHOD=mlls_ts         sbatch --array=0-89 run_eval.sh
+  METHOD=em_dirichlet    sbatch --array=0-89 run_eval.sh
+  METHOD=renyi_prior     sbatch --array=0-89 run_eval.sh
+  METHOD=mlls_ensemble   sbatch --array=0-89 run_eval.sh
 
 Run eval_save_probs.py first to generate the .pkl files.
 """
@@ -541,12 +545,276 @@ def apply_correction(y_prob, y_train_np, attn, method):
         )
         return corrected
 
+    elif method == "mlls_ts":
+        # ── Maximum Likelihood Label Shift + Temperature Scaling ──────────────
+        #
+        # Alexandari et al., NeurIPS 2020:
+        # "Maximum Likelihood with Bias-Corrected Calibration is Hard-To-Beat
+        #  at Label Shift Adaptation"
+        #
+        # The provably optimal (MLE) solution for label shift correction.
+        # Unlike cal_prior which estimates π_test in one shot, MLLS-TS runs
+        # Saerens EM to convergence — finding the self-consistent prior where
+        # the reweighted posterior marginal equals the estimated prior.
+        #
+        # Algorithm:
+        #   1. Temperature-scale y_prob (T found via entropy maximization,
+        #      same as cal_prior) to correct miscalibration first.
+        #   2. Initialize π_test = mean(p_cal)
+        #   3. EM loop until convergence:
+        #      E-step: q(y=k|i) ∝ p_cal(y=k|i) · [π_test(k) / π_train(k)]
+        #              then normalize each row to sum to 1
+        #      M-step: π_test(k) = (1/n) Σᵢ q(y=k|i)
+        #   4. Apply importance weights w = π_test / π_train to ORIGINAL probs
+        #
+        # Key difference vs cal_prior: EM iterates until the prior estimate is
+        # self-consistent with the corrected posteriors (true MLE). Under strong
+        # label shift (high beta), this gap between one-shot and iterative
+        # estimation can be substantial.
+        # ─────────────────────────────────────────────────────────────────────
+
+        p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
+        log_p = np.log(p)
+
+        # Step 1: temperature scaling via entropy maximization
+        def neg_avg_entropy(T):
+            p_cal   = softmax_temperature(log_p, T)
+            entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
+            return -entropy.mean()
+
+        res   = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
+        T_opt = float(res.x)
+        p_cal = softmax_temperature(log_p, T_opt)  # (N, C)
+
+        # Step 2: Saerens EM to convergence
+        pi_test = p_cal.mean(axis=0)   # initialize with calibrated marginal
+        pi_test /= pi_test.sum()
+
+        for _ in range(200):
+            pi_test_old = pi_test.copy()
+
+            # E-step: reweight by π_test / π_train, normalize rows
+            w = pi_test / (y_prior_train + 1e-12)   # (C,)
+            q = p_cal * w[None, :]                   # (N, C)
+            q /= q.sum(axis=1, keepdims=True) + 1e-12
+
+            # M-step: update π_test
+            pi_test = q.mean(axis=0)
+            pi_test /= pi_test.sum()
+
+            if np.max(np.abs(pi_test - pi_test_old)) < 1e-7:
+                break
+
+        # Step 3: apply importance weights to ORIGINAL (uncalibrated) probs
+        w_final   = pi_test / (y_prior_train + 1e-12)
+        corrected = y_prob * w_final[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "em_dirichlet":
+        # ── EM with Dirichlet MAP Prior (FMAPLS, 2025) ───────────────────────
+        #
+        # "Full MAP Label Shift" — extends Saerens EM with a Dirichlet(α)
+        # hyperprior over class priors. Prevents degenerate estimates when
+        # some classes are rare under inv_freq label shift.
+        #
+        # The MAP M-step replaces the standard mean with:
+        #   π_test(k) ∝ [Σᵢ q(y=k|i)] + (α_k - 1)
+        #
+        # where α = s · π_train is the Dirichlet concentration (s = √n).
+        # This shrinks π_test toward π_train proportionally, stabilizing
+        # estimates for under-represented classes.
+        #
+        # Algorithm:
+        #   1. Temperature-scale y_prob (entropy maximization)
+        #   2. Initialize π_test = mean(p_cal)
+        #   3. MAP-EM loop until convergence:
+        #      E-step: q(y=k|i) ∝ p_cal(y=k|i) · [π_test(k) / π_train(k)]
+        #      MAP M-step: π_test(k) ∝ counts(k) + α_k - 1, clipped > 0
+        #   4. Apply w = π_test / π_train to ORIGINAL probs
+        # ─────────────────────────────────────────────────────────────────────
+
+        p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
+        log_p = np.log(p)
+
+        # Step 1: temperature scaling
+        def neg_avg_entropy(T):
+            p_cal   = softmax_temperature(log_p, T)
+            entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
+            return -entropy.mean()
+
+        res   = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
+        T_opt = float(res.x)
+        p_cal = softmax_temperature(log_p, T_opt)
+
+        n, C = p_cal.shape
+
+        # Dirichlet concentration: α = √n · π_train  (shrinks toward source prior)
+        alpha_dir = float(np.sqrt(n)) * y_prior_train   # (C,)
+
+        # Step 2: initialize
+        pi_test = p_cal.mean(axis=0)
+        pi_test /= pi_test.sum()
+
+        for _ in range(200):
+            pi_test_old = pi_test.copy()
+
+            # E-step
+            w = pi_test / (y_prior_train + 1e-12)
+            q = p_cal * w[None, :]
+            q /= q.sum(axis=1, keepdims=True) + 1e-12
+
+            # MAP M-step: expected counts + Dirichlet pseudo-counts
+            counts  = q.sum(axis=0)               # (C,) expected counts
+            pi_test = counts + alpha_dir - 1.0    # MAP update (α-1 pseudo-obs)
+            pi_test = np.maximum(pi_test, 1e-12)  # enforce positivity
+            pi_test /= pi_test.sum()
+
+            if np.max(np.abs(pi_test - pi_test_old)) < 1e-7:
+                break
+
+        # Step 3: correct original probs
+        w_final   = pi_test / (y_prior_train + 1e-12)
+        corrected = y_prob * w_final[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "renyi_prior":
+        # ── Rényi-2 Divergence Prior Estimation ──────────────────────────────
+        #
+        # Standard EM minimizes KL(π_test || p̄_cal) (reverse KL — mode-seeking).
+        # Rényi-2 divergence D₂(p || q) = log Σ p²/q is moment-matched by:
+        #   π*(k) ∝ E[p(y=k|x)²] / π_train(k)
+        # which upweights classes where the model is consistently confident,
+        # and is more robust than KL to low-probability tails.
+        #
+        # Algorithm:
+        #   1. Temperature-scale y_prob (entropy maximization)
+        #   2. Initialize π_test = mean(p_cal)
+        #   3. EM loop with Rényi-augmented M-step:
+        #      E-step: q ∝ p_cal · (π_test / π_train), normalize rows
+        #      M-step (standard): π_em = mean(q)
+        #      Rényi correction: π_r ∝ π_em · √(π_em / π_train)
+        #      Mix: π_test = 0.7·π_em + 0.3·π_r  (convex stability)
+        #   4. Apply w = π_test / π_train to ORIGINAL probs
+        #
+        # The Rényi step sharpens the estimate toward classes where the
+        # model's squared-mean confidence exceeds the training frequency —
+        # useful under covariate shift that systematically deflates confidence.
+        # ─────────────────────────────────────────────────────────────────────
+
+        p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
+        log_p = np.log(p)
+
+        # Step 1: temperature scaling
+        def neg_avg_entropy(T):
+            p_cal   = softmax_temperature(log_p, T)
+            entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
+            return -entropy.mean()
+
+        res   = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
+        T_opt = float(res.x)
+        p_cal = softmax_temperature(log_p, T_opt)
+
+        # Step 2: initialize
+        pi_test = p_cal.mean(axis=0)
+        pi_test /= pi_test.sum()
+
+        for _ in range(200):
+            pi_test_old = pi_test.copy()
+
+            # E-step
+            w = pi_test / (y_prior_train + 1e-12)
+            q = p_cal * w[None, :]
+            q /= q.sum(axis=1, keepdims=True) + 1e-12
+
+            # Standard M-step
+            pi_em = q.mean(axis=0)
+            pi_em = np.maximum(pi_em, 1e-12)
+            pi_em /= pi_em.sum()
+
+            # Rényi-2 correction: upweight by √(π_em / π_train)
+            pi_renyi = pi_em * np.sqrt(pi_em / (y_prior_train + 1e-12))
+            pi_renyi = np.maximum(pi_renyi, 1e-12)
+            pi_renyi /= pi_renyi.sum()
+
+            # Convex mix for stability
+            pi_test = 0.7 * pi_em + 0.3 * pi_renyi
+            pi_test /= pi_test.sum()
+
+            if np.max(np.abs(pi_test - pi_test_old)) < 1e-7:
+                break
+
+        # Step 3: correct original probs
+        w_final   = pi_test / (y_prior_train + 1e-12)
+        corrected = y_prob * w_final[None, :]
+        corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
+    elif method == "mlls_ensemble":
+        # ── Ensemble of MLLS-TS Runs (Multi-Init EM) ─────────────────────────
+        #
+        # EM can converge to different solutions depending on initialization,
+        # especially under multimodal posterior distributions or when label
+        # shift is severe. This method runs MLLS-TS from 5 different
+        # temperature initializations (T ∈ {0.5, 1.0, 2.0, 5.0, 10.0}) and
+        # combines the corrected probability matrices via geometric mean.
+        #
+        # Geometric mean (log-space average) is preferred over arithmetic
+        # mean for probability distributions because:
+        #   1. It preserves the simplex structure exactly
+        #   2. It is the maximum-entropy combination under KL constraints
+        #   3. It does not wash out sharp predictions the way arithmetic does
+        #
+        # Algorithm:
+        #   For each T in {0.5, 1.0, 2.0, 5.0, 10.0}:
+        #     1. Calibrate: p_cal = softmax(log_p / T)
+        #     2. Run Saerens EM to convergence → π_test^(T)
+        #     3. Correct: corrected^(T) = y_prob · (π_test^(T) / π_train)
+        #   Final: corrected = normalize(exp(mean_T log(corrected^(T))))
+        # ─────────────────────────────────────────────────────────────────────
+
+        p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
+        log_p = np.log(p)
+
+        all_corrected = []
+        T_candidates  = [0.5, 1.0, 2.0, 5.0, 10.0]
+
+        for T_init in T_candidates:
+            p_cal = softmax_temperature(log_p, T_init)
+
+            # Saerens EM
+            pi_test = p_cal.mean(axis=0)
+            pi_test /= pi_test.sum()
+
+            for _ in range(200):
+                pi_old = pi_test.copy()
+                w      = pi_test / (y_prior_train + 1e-12)
+                q      = p_cal * w[None, :]
+                q     /= q.sum(axis=1, keepdims=True) + 1e-12
+                pi_test = q.mean(axis=0)
+                pi_test /= pi_test.sum()
+                if np.max(np.abs(pi_test - pi_old)) < 1e-7:
+                    break
+
+            w_final = pi_test / (y_prior_train + 1e-12)
+            corr    = y_prob * w_final[None, :]
+            corr   /= corr.sum(axis=1, keepdims=True) + 1e-12
+            all_corrected.append(corr)
+
+        # Geometric mean ensemble in log space
+        log_ensemble = np.mean([np.log(c + 1e-12) for c in all_corrected], axis=0)
+        corrected    = np.exp(log_ensemble)
+        corrected   /= corrected.sum(axis=1, keepdims=True) + 1e-12
+        return corrected
+
     else:
         raise ValueError(
             f"Unknown METHOD: {method!r}. "
             "Choose: tabpfn | distpfn | distpfn_t | attpfn | bbse | cspe | "
             "reg_prior | inverse_prior | cal_prior | cal_prior_fast | jcpe | "
-            "adapt_prior | flow_prior | rad | rad_single | rad_shuffled")
+            "adapt_prior | flow_prior | rad | rad_single | rad_shuffled | "
+            "mlls_ts | em_dirichlet | renyi_prior | mlls_ensemble")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

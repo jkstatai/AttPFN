@@ -53,7 +53,12 @@ SEED    = seeds[task_id // (len(betas) * len(alphas))]
 print(f"Task ID: {task_id} | beta={beta} | alpha={ALPHA} | SEED={SEED}")
 
 PROBS_DIR = os.path.join(BASE_DIR, 'data/probs')
-LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}.pkl')
+
+# Current (line 56):
+#LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}.pkl')
+
+# Change to:
+LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}_mc8.pkl')
 
 if not os.path.exists(LOAD_PATH):
     raise FileNotFoundError(

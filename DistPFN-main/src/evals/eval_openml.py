@@ -1,7 +1,7 @@
 """
 eval_openml.py
 --------------
-Stage 2: Load raw TabPFN probs from .pkl and apply METHOD correctionnn.
+Stage 2: Load raw TabPFN probs from .pkl and apply METHOD correction.
 CPU only — runs in seconds per (beta, alpha, seed).
 
 SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
@@ -26,7 +26,9 @@ SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
   METHOD=renyi_prior     sbatch --array=0-89 run_eval.sh
   METHOD=mlls_ensemble   sbatch --array=0-89 run_eval.sh
 
-Run eval_save_probs.py first to generate the .pkl files.
+Run eval_save_probs_mc{K}.py first to generate the .pkl files.
+Set MC_K env var to match which pkl to load (default=8).
+Results are saved to data/results_mc{MC_K}/ to avoid overwriting.
 """
 
 import os
@@ -39,7 +41,8 @@ from sklearn.metrics import roc_auc_score, log_loss, accuracy_score
 from .. import BASE_DIR, OPENML_LIST
 
 METHOD = os.environ.get("METHOD", "attpfn")
-print(f"METHOD={METHOD}")
+MC_K   = int(os.environ.get("MC_K", "8"))
+print(f"METHOD={METHOD}  MC_K={MC_K}")
 
 betas  = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0]
 alphas = [0.0, 1.0, 2.0]
@@ -53,17 +56,13 @@ SEED    = seeds[task_id // (len(betas) * len(alphas))]
 print(f"Task ID: {task_id} | beta={beta} | alpha={ALPHA} | SEED={SEED}")
 
 PROBS_DIR = os.path.join(BASE_DIR, 'data/probs')
-
-# Current (line 56):
-#LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}.pkl')
-
-# Change to:
-LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}_mc8.pkl')
+mc_suffix = f'_mc{MC_K}' if MC_K > 1 else ''
+LOAD_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}{mc_suffix}.pkl')
 
 if not os.path.exists(LOAD_PATH):
     raise FileNotFoundError(
         f"Probs file not found: {LOAD_PATH}\n"
-        "Run eval_save_probs.py first.")
+        f"Run eval_save_probs_mc{MC_K}.py first.")
 
 with open(LOAD_PATH, 'rb') as f:
     saved = pickle.load(f)
@@ -271,57 +270,12 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "flow_prior":
-        # ── Gradient-Flow Feature-Shift Denoising + Prior Correction ─────────
-        #
-        # Motivation:
-        #   Gaussian feature noise pushes TabPFN predictions toward the
-        #   simplex center — it inflates entropy. This is not uniform
-        #   miscalibration (which temperature scaling fixes globally);
-        #   it is a structured distortion of the probability simplex.
-        #
-        # Model:
-        #   Under small isotropic Gaussian noise on x, the noisy prediction
-        #   p_noisy is related to the clean prediction p_clean by a
-        #   gradient flow on the simplex driven by the Fisher score:
-        #
-        #     p_noisy ≈ p_clean + δ · ∇_p H(p_clean)
-        #
-        #   where H is Shannon entropy and δ ∝ α² (noise variance).
-        #   Inverting this flow to first order gives:
-        #
-        #     p_clean ≈ p_noisy - δ · ∇_p H(p_noisy)
-        #             ∝ p_noisy^(1 + ε)     [Tsallis sharpening]
-        #
-        #   because ∇_p H(p) = -(1 + log p), so subtracting it from
-        #   log p_noisy gives (1+ε)·log p_noisy up to a constant.
-        #
-        # Self-supervised ε selection:
-        #   Under zero label shift, the sharpened mean should match
-        #   π_train. We find ε* by minimizing:
-        #
-        #     KL(π_train || mean(sharpen(y_prob, ε)))
-        #
-        #   This uses only y_prob and y_prior_train — no labels needed.
-        #   When label shift is also present, ε* undershoots (good: it
-        #   only partially corrects feature shift, leaving label shift
-        #   correction to the subsequent cal_prior step).
-        #
-        # Pipeline:
-        #   1. Tsallis-sharpen y_prob with ε* → undo feature-shift inflation
-        #   2. Run cal_prior entropy maximization on sharpened probs
-        #      → estimate π_test (handles label shift)
-        #   3. Apply prior correction to ORIGINAL y_prob
-        #      → final corrected predictions
-        # ─────────────────────────────────────────────────────────────────────
-
         p = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
 
-        # Step 1: find ε* via self-supervised KL minimization
         def kl_train(eps):
             p_sharp = p ** (1.0 + eps)
             p_sharp /= p_sharp.sum(axis=1, keepdims=True) + 1e-12
             p_mean   = p_sharp.mean(axis=0)
-            # KL(π_train || p_mean)
             return np.sum(
                 y_prior_train * np.log(
                     (y_prior_train + 1e-12) / (p_mean + 1e-12)
@@ -331,12 +285,9 @@ def apply_correction(y_prob, y_train_np, attn, method):
         res = minimize_scalar(kl_train, bounds=(0.0, 10.0), method='bounded')
         eps = float(res.x)
 
-        # Step 2: Tsallis sharpen — invert the entropy-inflating flow
         p_sharp = p ** (1.0 + eps)
         p_sharp /= p_sharp.sum(axis=1, keepdims=True) + 1e-12
 
-        # Step 3: cal_prior entropy maximization on sharpened probs
-        # → estimates π_test under label shift
         log_p_sharp = np.log(np.clip(p_sharp, 1e-12, 1.0))
 
         def neg_avg_entropy(T):
@@ -348,13 +299,11 @@ def apply_correction(y_prob, y_train_np, attn, method):
         T_opt = float(res2.x)
         p_cal = softmax_temperature(log_p_sharp, T_opt)
 
-        # Step 4: estimate π_test and correct ORIGINAL probs
         pi_test   = p_cal.mean(axis=0)
         w         = pi_test / (y_prior_train + 1e-12)
         corrected = y_prob * w[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
-        # ─────────────────────────────────────────────────────────────────────
 
     elif method in ("rad", "rad_single", "rad_shuffled"):
         from scipy import sparse
@@ -551,37 +500,9 @@ def apply_correction(y_prob, y_train_np, attn, method):
         return corrected
 
     elif method == "mlls_ts":
-        # ── Maximum Likelihood Label Shift + Temperature Scaling ──────────────
-        #
-        # Alexandari et al., NeurIPS 2020:
-        # "Maximum Likelihood with Bias-Corrected Calibration is Hard-To-Beat
-        #  at Label Shift Adaptation"
-        #
-        # The provably optimal (MLE) solution for label shift correction.
-        # Unlike cal_prior which estimates π_test in one shot, MLLS-TS runs
-        # Saerens EM to convergence — finding the self-consistent prior where
-        # the reweighted posterior marginal equals the estimated prior.
-        #
-        # Algorithm:
-        #   1. Temperature-scale y_prob (T found via entropy maximization,
-        #      same as cal_prior) to correct miscalibration first.
-        #   2. Initialize π_test = mean(p_cal)
-        #   3. EM loop until convergence:
-        #      E-step: q(y=k|i) ∝ p_cal(y=k|i) · [π_test(k) / π_train(k)]
-        #              then normalize each row to sum to 1
-        #      M-step: π_test(k) = (1/n) Σᵢ q(y=k|i)
-        #   4. Apply importance weights w = π_test / π_train to ORIGINAL probs
-        #
-        # Key difference vs cal_prior: EM iterates until the prior estimate is
-        # self-consistent with the corrected posteriors (true MLE). Under strong
-        # label shift (high beta), this gap between one-shot and iterative
-        # estimation can be substantial.
-        # ─────────────────────────────────────────────────────────────────────
-
         p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
         log_p = np.log(p)
 
-        # Step 1: temperature scaling via entropy maximization
         def neg_avg_entropy(T):
             p_cal   = softmax_temperature(log_p, T)
             entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
@@ -589,60 +510,30 @@ def apply_correction(y_prob, y_train_np, attn, method):
 
         res   = minimize_scalar(neg_avg_entropy, bounds=(0.5, 20.0), method='bounded')
         T_opt = float(res.x)
-        p_cal = softmax_temperature(log_p, T_opt)  # (N, C)
+        p_cal = softmax_temperature(log_p, T_opt)
 
-        # Step 2: Saerens EM to convergence
-        pi_test = p_cal.mean(axis=0)   # initialize with calibrated marginal
+        pi_test = p_cal.mean(axis=0)
         pi_test /= pi_test.sum()
 
         for _ in range(200):
             pi_test_old = pi_test.copy()
-
-            # E-step: reweight by π_test / π_train, normalize rows
-            w = pi_test / (y_prior_train + 1e-12)   # (C,)
-            q = p_cal * w[None, :]                   # (N, C)
+            w = pi_test / (y_prior_train + 1e-12)
+            q = p_cal * w[None, :]
             q /= q.sum(axis=1, keepdims=True) + 1e-12
-
-            # M-step: update π_test
             pi_test = q.mean(axis=0)
             pi_test /= pi_test.sum()
-
             if np.max(np.abs(pi_test - pi_test_old)) < 1e-7:
                 break
 
-        # Step 3: apply importance weights to ORIGINAL (uncalibrated) probs
         w_final   = pi_test / (y_prior_train + 1e-12)
         corrected = y_prob * w_final[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
     elif method == "em_dirichlet":
-        # ── EM with Dirichlet MAP Prior (FMAPLS, 2025) ───────────────────────
-        #
-        # "Full MAP Label Shift" — extends Saerens EM with a Dirichlet(α)
-        # hyperprior over class priors. Prevents degenerate estimates when
-        # some classes are rare under inv_freq label shift.
-        #
-        # The MAP M-step replaces the standard mean with:
-        #   π_test(k) ∝ [Σᵢ q(y=k|i)] + (α_k - 1)
-        #
-        # where α = s · π_train is the Dirichlet concentration (s = √n).
-        # This shrinks π_test toward π_train proportionally, stabilizing
-        # estimates for under-represented classes.
-        #
-        # Algorithm:
-        #   1. Temperature-scale y_prob (entropy maximization)
-        #   2. Initialize π_test = mean(p_cal)
-        #   3. MAP-EM loop until convergence:
-        #      E-step: q(y=k|i) ∝ p_cal(y=k|i) · [π_test(k) / π_train(k)]
-        #      MAP M-step: π_test(k) ∝ counts(k) + α_k - 1, clipped > 0
-        #   4. Apply w = π_test / π_train to ORIGINAL probs
-        # ─────────────────────────────────────────────────────────────────────
-
         p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
         log_p = np.log(p)
 
-        # Step 1: temperature scaling
         def neg_avg_entropy(T):
             p_cal   = softmax_temperature(log_p, T)
             entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
@@ -653,65 +544,32 @@ def apply_correction(y_prob, y_train_np, attn, method):
         p_cal = softmax_temperature(log_p, T_opt)
 
         n, C = p_cal.shape
+        alpha_dir = float(np.sqrt(n)) * y_prior_train
 
-        # Dirichlet concentration: α = √n · π_train  (shrinks toward source prior)
-        alpha_dir = float(np.sqrt(n)) * y_prior_train   # (C,)
-
-        # Step 2: initialize
         pi_test = p_cal.mean(axis=0)
         pi_test /= pi_test.sum()
 
         for _ in range(200):
             pi_test_old = pi_test.copy()
-
-            # E-step
             w = pi_test / (y_prior_train + 1e-12)
             q = p_cal * w[None, :]
             q /= q.sum(axis=1, keepdims=True) + 1e-12
-
-            # MAP M-step: expected counts + Dirichlet pseudo-counts
-            counts  = q.sum(axis=0)               # (C,) expected counts
-            pi_test = counts + alpha_dir - 1.0    # MAP update (α-1 pseudo-obs)
-            pi_test = np.maximum(pi_test, 1e-12)  # enforce positivity
+            counts  = q.sum(axis=0)
+            pi_test = counts + alpha_dir - 1.0
+            pi_test = np.maximum(pi_test, 1e-12)
             pi_test /= pi_test.sum()
-
             if np.max(np.abs(pi_test - pi_test_old)) < 1e-7:
                 break
 
-        # Step 3: correct original probs
         w_final   = pi_test / (y_prior_train + 1e-12)
         corrected = y_prob * w_final[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
     elif method == "renyi_prior":
-        # ── Rényi-2 Divergence Prior Estimation ──────────────────────────────
-        #
-        # Standard EM minimizes KL(π_test || p̄_cal) (reverse KL — mode-seeking).
-        # Rényi-2 divergence D₂(p || q) = log Σ p²/q is moment-matched by:
-        #   π*(k) ∝ E[p(y=k|x)²] / π_train(k)
-        # which upweights classes where the model is consistently confident,
-        # and is more robust than KL to low-probability tails.
-        #
-        # Algorithm:
-        #   1. Temperature-scale y_prob (entropy maximization)
-        #   2. Initialize π_test = mean(p_cal)
-        #   3. EM loop with Rényi-augmented M-step:
-        #      E-step: q ∝ p_cal · (π_test / π_train), normalize rows
-        #      M-step (standard): π_em = mean(q)
-        #      Rényi correction: π_r ∝ π_em · √(π_em / π_train)
-        #      Mix: π_test = 0.7·π_em + 0.3·π_r  (convex stability)
-        #   4. Apply w = π_test / π_train to ORIGINAL probs
-        #
-        # The Rényi step sharpens the estimate toward classes where the
-        # model's squared-mean confidence exceeds the training frequency —
-        # useful under covariate shift that systematically deflates confidence.
-        # ─────────────────────────────────────────────────────────────────────
-
         p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
         log_p = np.log(p)
 
-        # Step 1: temperature scaling
         def neg_avg_entropy(T):
             p_cal   = softmax_temperature(log_p, T)
             entropy = -(p_cal * np.log(p_cal + 1e-12)).sum(axis=1)
@@ -721,64 +579,31 @@ def apply_correction(y_prob, y_train_np, attn, method):
         T_opt = float(res.x)
         p_cal = softmax_temperature(log_p, T_opt)
 
-        # Step 2: initialize
         pi_test = p_cal.mean(axis=0)
         pi_test /= pi_test.sum()
 
         for _ in range(200):
             pi_test_old = pi_test.copy()
-
-            # E-step
             w = pi_test / (y_prior_train + 1e-12)
             q = p_cal * w[None, :]
             q /= q.sum(axis=1, keepdims=True) + 1e-12
-
-            # Standard M-step
             pi_em = q.mean(axis=0)
             pi_em = np.maximum(pi_em, 1e-12)
             pi_em /= pi_em.sum()
-
-            # Rényi-2 correction: upweight by √(π_em / π_train)
             pi_renyi = pi_em * np.sqrt(pi_em / (y_prior_train + 1e-12))
             pi_renyi = np.maximum(pi_renyi, 1e-12)
             pi_renyi /= pi_renyi.sum()
-
-            # Convex mix for stability
             pi_test = 0.7 * pi_em + 0.3 * pi_renyi
             pi_test /= pi_test.sum()
-
             if np.max(np.abs(pi_test - pi_test_old)) < 1e-7:
                 break
 
-        # Step 3: correct original probs
         w_final   = pi_test / (y_prior_train + 1e-12)
         corrected = y_prob * w_final[None, :]
         corrected /= corrected.sum(axis=1, keepdims=True) + 1e-12
         return corrected
 
     elif method == "mlls_ensemble":
-        # ── Ensemble of MLLS-TS Runs (Multi-Init EM) ─────────────────────────
-        #
-        # EM can converge to different solutions depending on initialization,
-        # especially under multimodal posterior distributions or when label
-        # shift is severe. This method runs MLLS-TS from 5 different
-        # temperature initializations (T ∈ {0.5, 1.0, 2.0, 5.0, 10.0}) and
-        # combines the corrected probability matrices via geometric mean.
-        #
-        # Geometric mean (log-space average) is preferred over arithmetic
-        # mean for probability distributions because:
-        #   1. It preserves the simplex structure exactly
-        #   2. It is the maximum-entropy combination under KL constraints
-        #   3. It does not wash out sharp predictions the way arithmetic does
-        #
-        # Algorithm:
-        #   For each T in {0.5, 1.0, 2.0, 5.0, 10.0}:
-        #     1. Calibrate: p_cal = softmax(log_p / T)
-        #     2. Run Saerens EM to convergence → π_test^(T)
-        #     3. Correct: corrected^(T) = y_prob · (π_test^(T) / π_train)
-        #   Final: corrected = normalize(exp(mean_T log(corrected^(T))))
-        # ─────────────────────────────────────────────────────────────────────
-
         p     = np.clip(y_prob.astype(np.float64), 1e-12, 1.0)
         log_p = np.log(p)
 
@@ -787,8 +612,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
 
         for T_init in T_candidates:
             p_cal = softmax_temperature(log_p, T_init)
-
-            # Saerens EM
             pi_test = p_cal.mean(axis=0)
             pi_test /= pi_test.sum()
 
@@ -807,7 +630,6 @@ def apply_correction(y_prob, y_train_np, attn, method):
             corr   /= corr.sum(axis=1, keepdims=True) + 1e-12
             all_corrected.append(corr)
 
-        # Geometric mean ensemble in log space
         log_ensemble = np.mean([np.log(c + 1e-12) for c in all_corrected], axis=0)
         corrected    = np.exp(log_ensemble)
         corrected   /= corrected.sum(axis=1, keepdims=True) + 1e-12
@@ -842,13 +664,13 @@ for name, data in saved.items():
         'cross_entropy': log_loss(y_test_np, y_eval),
     }
 
-# ── Save CSV ──────────────────────────────────────────────────────────────────
+# ── Save CSV — separate folder per MC_K to avoid overwriting ─────────────────
 openml_list = OPENML_LIST
 scores_df   = pd.DataFrame(scores).T.reset_index()
 scores_df.columns = ['Name', 'roc', 'accuracy', 'cross_entropy']
 result_df   = pd.merge(openml_list.reset_index(), scores_df, on='Name')
 
-out_dir  = os.path.join(BASE_DIR, 'data')
+out_dir  = os.path.join(BASE_DIR, f'data/results_mc{MC_K}')
 os.makedirs(out_dir, exist_ok=True)
 out_path = os.path.join(out_dir, f'openml_{METHOD}_beta{beta}_alpha{ALPHA}_seed{SEED}.csv')
 result_df.to_csv(out_path, index=False)

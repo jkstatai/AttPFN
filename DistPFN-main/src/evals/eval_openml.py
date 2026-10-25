@@ -1,7 +1,7 @@
 """
 eval_openml.py
 --------------
-Stage 2: Load raw TabPFN probs from .pkl and apply METHOD correction.
+Stage 2: Load raw TabPFN probs from .pkl and apply METHOD correctionnn.
 CPU only — runs in seconds per (beta, alpha, seed).
 
 SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds

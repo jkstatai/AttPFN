@@ -10,7 +10,7 @@
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:h200:1
 #SBATCH --time=24:00:00
-#SBATCH --array=0-29
+#SBATCH --array=0-89
 
 module load GCCcore/13.2.0 Python/3.11.5
 module load CUDA/12.4.0

@@ -3,19 +3,20 @@ eval_save_probs_naicl_est.py
 ----------------------------
 Stage 1 (NAICL-Est variant): same as eval_save_probs_naicl.py but
 alpha is ESTIMATED from X_train / X_test variance instead of being
-taken from the experiment grid.
+used directly.
 
 Differences from eval_save_probs_naicl.py:
-  1. No alpha grid — SLURM array is 30 tasks = 6 betas × 5 seeds.
-  2. estimate_alpha(X_train_np, X_test_np) computes alpha_est per dataset.
-  3. alpha_est is used in both augment_train_context and apply_feature_shift.
-  4. Save path uses suffix _naicl_est.pkl (no alpha in filename).
-  5. k_samples = MC_K always (alpha_est > 0 for any real shift).
+  1. Same 90-job grid (6 betas × 3 alphas × 5 seeds).
+  2. true ALPHA is used to corrupt X_test (X_test_noisy), simulating real-world.
+  3. estimate_alpha(X_train, X_test_noisy) computes alpha_est per dataset.
+  4. alpha_est (NOT true ALPHA) is used in augment_train_context and apply_feature_shift.
+  5. Both alpha_est and true_alpha stored in pkl for post-hoc comparison.
+  6. Save path: probs_beta{beta}_alpha{ALPHA}_seed{SEED}_naicl_est.pkl
 
 GPU required. Run this ONCE — subsequent methods load from the .pkl.
 
-SLURM: 30 tasks = 6 betas × 5 seeds
-  sbatch --array=0-29 run_save_probs_naicl_est.sh
+SLURM: 90 tasks = 6 betas × 3 alphas × 5 seeds
+  sbatch --array=0-89 run_save_probs_naicl_est.sh
 """
 
 import os
@@ -39,20 +40,22 @@ MULTICLASS_CKPT = '/scratch/jk201/tabpfn3_weights/tabpfn-v3-classifier-v3_202604
 MC_K = 32
 print(f"MC_K={MC_K} (fixed)")
 
-# ── Shift grid — NO alpha axis (estimated per dataset) ───────────────────────
-betas = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0]
-seeds = [2025, 2026, 2027, 2028, 2029]
+# ── Shift grid — same as oracle NAICL ────────────────────────────────────────
+betas  = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0]
+alphas = [0.0, 1.0, 2.0]
+seeds  = [2025, 2026, 2027, 2028, 2029]
 
 task_id = int(os.environ.get("SLURM_ARRAY_TASK_ID", 0))
 beta    = betas[task_id % len(betas)]
-SEED    = seeds[task_id // len(betas)]
+ALPHA   = alphas[(task_id // len(betas)) % len(alphas)]
+SEED    = seeds[task_id // (len(betas) * len(alphas))]
 
-print(f"Task ID: {task_id} | beta={beta} | SEED={SEED}")
+print(f"Task ID: {task_id} | beta={beta} | true_alpha={ALPHA} | SEED={SEED}")
 
 # ── Output path ───────────────────────────────────────────────────────────────
 PROBS_DIR = os.path.join(BASE_DIR, 'data/probs')
 os.makedirs(PROBS_DIR, exist_ok=True)
-SAVE_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_seed{SEED}_naicl_est.pkl')  # CHANGED: no alpha in name
+SAVE_PATH = os.path.join(PROBS_DIR, f'probs_beta{beta}_alpha{ALPHA}_seed{SEED}_naicl_est.pkl')
 
 if os.path.exists(SAVE_PATH):
     with open(SAVE_PATH, 'rb') as f:
@@ -64,28 +67,39 @@ else:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-def estimate_alpha(X_train, X_test):                                             # NEW
+def corrupt_test(X_test, X_train, alpha, seed):
+    """Add feature noise to X_test using true alpha. Simulates real-world corrupted test set."""
+    if alpha == 0.0:
+        return X_test
+    std_train = X_train.std(axis=0)
+    std_train = np.where(std_train == 0, 1.0, std_train)
+    rng = np.random.default_rng([seed, 88888])
+    noise = rng.normal(0, alpha * std_train, size=X_test.shape)
+    return X_test + noise.astype(X_test.dtype)
+
+
+def estimate_alpha(X_train, X_test_noisy):
     """
-    Estimate alpha from the variance difference between X_test and X_train.
-    Assumes: var(X_test) = var(X_train_clean) + alpha^2 * var(X_train)
+    Estimate alpha from the variance difference between X_test_noisy and X_train.
+    Assumes: var(X_test_noisy) = var(X_train_clean) + alpha^2 * var(X_train)
              and var(X_train_clean) ≈ var(X_train).
     Returns a scalar alpha_est >= 0.
     """
     std_train = X_train.std(axis=0)
     std_train = np.where(std_train == 0, 1.0, std_train)
-    var_diff  = np.maximum(X_test.var(axis=0) - X_train.var(axis=0), 0.0)
+    var_diff  = np.maximum(X_test_noisy.var(axis=0) - X_train.var(axis=0), 0.0)
     alpha_per_feat = np.sqrt(var_diff) / std_train
     return float(np.mean(alpha_per_feat))
 
 
-def apply_feature_shift(X_test, X_train, alpha, rng):
-    """Add Gaussian noise scaled by alpha * std(X_train) to X_test."""
+def apply_feature_shift(X_test_noisy, X_train, alpha, rng):
+    """Add additional Gaussian noise scaled by alpha * std(X_train) to X_test_noisy."""
     if alpha == 0.0:
-        return X_test
+        return X_test_noisy
     std_train = X_train.std(axis=0)
     std_train = np.where(std_train == 0, 1.0, std_train)
-    noise = rng.normal(0, alpha * std_train, size=X_test.shape)
-    return X_test + noise.astype(X_test.dtype)
+    noise = rng.normal(0, alpha * std_train, size=X_test_noisy.shape)
+    return X_test_noisy + noise.astype(X_test_noisy.dtype)
 
 
 def augment_train_context(X_train, y_train, alpha, seed):
@@ -202,20 +216,24 @@ for did in tqdm(openml_list.index):
             y_test_np  = np.array(y_test).astype(int)
 
             X_train_np = np.array(X_train)
-            X_test_np  = np.array(X_test)
+            X_test_np  = np.array(X_test)  # clean X_test
 
             n_classes  = len(np.unique(y_train_np))
             model_path = BINARY_CKPT if n_classes == 2 else MULTICLASS_CKPT
 
-            # ── NAICL-Est: estimate alpha from X_train / X_test ──────────────
-            alpha_est = estimate_alpha(X_train_np, X_test_np)                   # CHANGED
-            print(f"  [{entry['Name']}] alpha_est={alpha_est:.3f}")             # CHANGED
+            # ── Step 1: corrupt X_test with true alpha (simulates real world) ─
+            X_test_noisy = corrupt_test(X_test_np, X_train_np, ALPHA, SEED)
 
+            # ── Step 2: estimate alpha from noisy X_test ──────────────────────
+            alpha_est = estimate_alpha(X_train_np, X_test_noisy)
+            print(f"  [{entry['Name']}] true_alpha={ALPHA}  alpha_est={alpha_est:.3f}")
+
+            # ── Step 3: NAICL augment using alpha_est (not true ALPHA) ────────
             X_train_aug, y_train_aug = augment_train_context(
-                X_train_np, y_train_np, alpha_est, SEED)                        # CHANGED
+                X_train_np, y_train_np, alpha_est, SEED)
             print(f"  [{entry['Name']}] X_train: {X_train_np.shape} → aug: {X_train_aug.shape}")
 
-            k_samples = MC_K  # always use MC_K (alpha_est may be > 0 for any beta)  # CHANGED
+            k_samples = MC_K
 
             best_roc   = -1
             best_entry = None
@@ -234,7 +252,8 @@ for did in tqdm(openml_list.index):
 
                     for k in range(k_samples):
                         rng_k    = np.random.default_rng([SEED, k])
-                        X_test_k = apply_feature_shift(X_test_np, X_train_np, alpha_est, rng_k)  # CHANGED
+                        # MC loop: add noise to noisy X_test using alpha_est
+                        X_test_k = apply_feature_shift(X_test_noisy, X_train_np, alpha_est, rng_k)
 
                         extractor = AttentionExtractor()
                         extractor.register(clf.models_)
@@ -268,14 +287,15 @@ for did in tqdm(openml_list.index):
                     if roc > best_roc:
                         best_roc   = roc
                         best_entry = {
-                            'y_prob':     y_prob,
-                            'attn':       attn,
-                            'y_train_np': y_train_np,
-                            'y_test_np':  y_test_np,
-                            'n_classes':  n_classes,
-                            'alpha_est':  alpha_est,                             # CHANGED: store for analysis
-                            'X_train_np': X_train_np,                            # CHANGED: store for estimator validation
-                            'X_test_np':  X_test_np,                             # CHANGED: store for estimator validation
+                            'y_prob':      y_prob,
+                            'attn':        attn,
+                            'y_train_np':  y_train_np,
+                            'y_test_np':   y_test_np,
+                            'n_classes':   n_classes,
+                            'alpha_est':   alpha_est,   # estimated alpha
+                            'true_alpha':  ALPHA,       # true alpha for validation
+                            'X_train_np':  X_train_np,
+                            'X_test_np':   X_test_noisy,
                         }
                 except Exception as e:
                     print(f"  N={N} error [{entry['Name']}]: {e}")
@@ -285,7 +305,7 @@ for did in tqdm(openml_list.index):
                 saved[entry['Name']] = best_entry
                 with open(SAVE_PATH, 'wb') as f:
                     pickle.dump(saved, f)
-                print(f"  {entry['Name']}: ROC={best_roc:.3f}  alpha_est={alpha_est:.3f}")
+                print(f"  {entry['Name']}: ROC={best_roc:.3f}  true_alpha={ALPHA}  alpha_est={alpha_est:.3f}")
 
     except Exception as e:
         print(f"  Unexpected [{entry['Name']}]: {e}")

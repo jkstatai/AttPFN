@@ -9,7 +9,7 @@
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=16G
 #SBATCH --time=0:30:00
-#SBATCH --array=0-29
+#SBATCH --array=0-89
 
 module load GCCcore/13.2.0 Python/3.11.5
 module load git

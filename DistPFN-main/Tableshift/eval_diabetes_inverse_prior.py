@@ -64,7 +64,13 @@ def preprocess(df_split, feature_cols, encoders=None, fit=False):
                     lambda x: le.transform([x])[0] if x in le.classes_ else -1
                 )
         else:
-            X[col] = X[col].fillna(X[col].median() if fit else 0)
+            numeric_col = pd.to_numeric(X[col], errors='coerce')
+            if fit:
+                med = numeric_col.median()
+                encoders[f'_med_{col}'] = med
+            else:
+                med = encoders.get(f'_med_{col}', 0)
+            X[col] = numeric_col.fillna(med)
 
     return X.values.astype(np.float32), encoders
 

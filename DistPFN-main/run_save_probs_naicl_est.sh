@@ -3,17 +3,20 @@
 #SBATCH --mail-user=jk201@rice.edu
 #SBATCH --mail-type=ALL
 #SBATCH --account=ml75
-#SBATCH --partition=gpu
+#SBATCH --partition=commons
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --gres=gpu:1
-#SBATCH --time=2:00:00
+#SBATCH --gres=gpu:h200:1
+#SBATCH --time=24:00:00
 #SBATCH --array=0-29
 
 module load GCCcore/13.2.0 Python/3.11.5
+module load CUDA/12.4.0
 module load git
+
+export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxG"
 
 echo "SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID"
 

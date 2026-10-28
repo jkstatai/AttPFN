@@ -3,12 +3,12 @@
 #SBATCH --mail-user=jk201@rice.edu
 #SBATCH --mail-type=ALL
 #SBATCH --account=ml75
-#SBATCH --partition=shared
+#SBATCH --partition=commons
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=2
 #SBATCH --mem=16G
-#SBATCH --time=1:00:00
+#SBATCH --time=0:30:00
 #SBATCH --array=0-29
 
 module load GCCcore/13.2.0 Python/3.11.5

@@ -2,7 +2,7 @@
 #SBATCH --job-name=tabred_stage1
 #SBATCH --output=logs/tabred_stage1_%j.out
 #SBATCH --error=logs/tabred_stage1_%j.err
-#SBATCH --time=48:00:00
+#SBATCH --time=24:00:00
 #SBATCH --mem=64G
 #SBATCH --gres=gpu:h200:1
 #SBATCH --cpus-per-task=8

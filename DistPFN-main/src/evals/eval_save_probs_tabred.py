@@ -55,7 +55,7 @@ def augment_with_noise(X, y, alpha, rng):
     """Append noisy copy of X to train (NAICL augmentation)."""
     if alpha == 0.0:
         return X, y
-    noise = rng.randn(*X.shape).astype(np.float32) * alpha
+    noise = rng.standard_normal(X.shape).astype(np.float32) * alpha
     X_noisy = X + noise
     X_aug   = np.concatenate([X, X_noisy], axis=0)
     y_aug   = np.concatenate([y, y],       axis=0)
@@ -64,7 +64,7 @@ def augment_with_noise(X, y, alpha, rng):
 
 def fit_predict(X_train, y_train, X_test, n_estimators, seed):
     """Fit TabPFN and return predicted probabilities on X_test."""
-    clf = TabPFNClassifier(n_estimators=n_estimators, seed=seed)
+    clf = TabPFNClassifier(n_estimators=n_estimators)
     clf.fit(X_train, y_train)
     return clf.predict_proba(X_test)
 

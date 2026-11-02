@@ -12,8 +12,8 @@ from sklearn.metrics import log_loss
 from tabpfn import TabPFNClassifier
 
 # ── Config ────────────────────────────────────────────────────────────────────
-DATA_ROOT = Path("/Users/justinkao/Desktop/Projects/TabShift/DistPFN-main/Tableshift/kaggle/data")
-OUT_DIR   = Path("/Users/justinkao/Desktop/Projects/TabShift/DistPFN-main/data/probs")
+DATA_ROOT = Path("/scratch/jk201/AttPFN/DistPFN-main/data/tabred")
+OUT_DIR   = Path("/scratch/jk201/AttPFN/DistPFN-main/data/probs")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 DATASETS = ["homesite-insurance", "ecom-offers", "homecredit-default"]

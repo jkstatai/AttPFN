@@ -24,8 +24,8 @@ from methods.distpfn import DistPFN_T          # distpfn_t correction
 from methods.inverse_prior import InversePrior  # inverse_prior correction
 
 # ── Config ────────────────────────────────────────────────────────────────────
-PROBS_DIR  = Path("/Users/justinkao/Desktop/Projects/TabShift/DistPFN-main/data/probs")
-OUT_DIR    = Path("/Users/justinkao/Desktop/Projects/TabShift/DistPFN-main/data/results_tabred")
+PROBS_DIR  = Path("/scratch/jk201/AttPFN/DistPFN-main/data/probs")
+OUT_DIR    = Path("/scratch/jk201/AttPFN/DistPFN-main/data/results_tabred")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 DATASETS = ["homesite_insurance", "ecom_offers", "homecredit_default"]

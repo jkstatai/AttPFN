@@ -23,5 +23,4 @@ echo "Job ID: $SLURM_JOB_ID"
 echo "Node:   $SLURM_NODELIST"
 
 cd /scratch/jk201/AttPFN/DistPFN-main
-pip install tabred --break-system-packages --quiet 2>/dev/null || true
 python src/evals/eval_save_probs_tabred.py homesite-insurance ecom-offers homecredit-default

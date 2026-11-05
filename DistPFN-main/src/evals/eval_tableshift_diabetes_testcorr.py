@@ -1,0 +1,130 @@
+"""
+Stage 2 (CPU): Evaluate test-time correction results for diabetes_readmission.
+
+Loads probs_tableshift_diabetes_testcorr_val.pkl produced by Stage 1,
+selects best alpha by val ROC, and reports test metrics.
+
+Also applies inverse_prior and distpfn_t corrections on top of best-alpha probs.
+
+Usage:
+    METHOD=tabpfn       python -m src.evals.eval_tableshift_diabetes_testcorr
+    METHOD=inverse_prior python -m src.evals.eval_tableshift_diabetes_testcorr
+    METHOD=distpfn_t    python -m src.evals.eval_tableshift_diabetes_testcorr
+"""
+
+import os, pickle
+import numpy as np
+import pandas as pd
+from sklearn.metrics import roc_auc_score, log_loss, accuracy_score
+
+LOAD_PATH = "/scratch/jk201/AttPFN/DistPFN-main/probs_tableshift_diabetes_testcorr_val.pkl"
+OUT_DIR   = "/scratch/jk201/AttPFN/DistPFN-main/results"
+METHOD    = os.environ.get("METHOD", "tabpfn")
+
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# ── Load saved probs ──────────────────────────────────────────────────────────
+with open(LOAD_PATH, "rb") as f:
+    obj = pickle.load(f)
+
+results    = obj["results"]     # alpha -> {p_val, p_test, val_roc, val_ce}
+best_alpha = obj["best_alpha"]
+y_val      = obj["y_val"]
+y_test     = obj["y_test"]
+alpha_grid = obj["alpha_grid"]
+
+print(f"METHOD={METHOD}")
+print(f"Best alpha (val ROC): {best_alpha}")
+print(f"All alphas: {alpha_grid}\n")
+
+# ── Print full alpha grid for reference ──────────────────────────────────────
+print(f"{'alpha':>6}  {'val_ROC':>8}  {'val_CE':>8}")
+print("-" * 30)
+for alpha in alpha_grid:
+    r = results[alpha]
+    print(f"{alpha:>6.2f}  {r['val_roc']:>8.4f}  {r['val_ce']:>8.4f}")
+print()
+
+# ── Helper: apply post-hoc correction ────────────────────────────────────────
+def apply_correction(p, y_tr_pos_rate, method):
+    """Apply label-shift or temperature correction to probabilities."""
+    if method == "tabpfn":
+        return p
+
+    p0, p1 = p[:, 0], p[:, 1]
+
+    if method == "inverse_prior":
+        # Divide by train prior, renormalize
+        prior_train = np.array([1 - y_tr_pos_rate, y_tr_pos_rate])
+        p_adj = p / (prior_train + 1e-12)
+        p_adj = p_adj / p_adj.sum(axis=1, keepdims=True)
+        return p_adj
+
+    if method == "distpfn_t":
+        # Temperature scaling to match val pos rate
+        val_pos_rate = y_val.mean()
+        # Binary search for temperature T such that mean predicted pos = val_pos_rate
+        lo, hi = 0.01, 100.0
+        for _ in range(60):
+            T = (lo + hi) / 2.0
+            log_p = np.log(p + 1e-12)
+            p_t = np.exp(log_p / T)
+            p_t = p_t / p_t.sum(axis=1, keepdims=True)
+            if p_t[:, 1].mean() < val_pos_rate:
+                hi = T
+            else:
+                lo = T
+        return p_t
+
+    raise ValueError(f"Unknown method: {method}")
+
+TRAIN_POS_RATE = 0.424  # fixed from dataset stats
+
+# ── Evaluate using best alpha ─────────────────────────────────────────────────
+p_val_base  = results[best_alpha]["p_val"]
+p_test_base = results[best_alpha]["p_test"]
+
+p_val_corr  = apply_correction(p_val_base,  TRAIN_POS_RATE, METHOD)
+p_test_corr = apply_correction(p_test_base, TRAIN_POS_RATE, METHOD)
+
+val_roc  = roc_auc_score(y_val,  p_val_corr[:, 1])
+val_ce   = log_loss(y_val,  p_val_corr)
+val_acc  = accuracy_score(y_val,  p_val_corr[:, 1] >= 0.5)
+
+test_roc = roc_auc_score(y_test, p_test_corr[:, 1])
+test_ce  = log_loss(y_test, p_test_corr)
+test_acc = accuracy_score(y_test, p_test_corr[:, 1] >= 0.5)
+
+print(f"=== METHOD={METHOD}, best_alpha={best_alpha} ===")
+print(f"Val  ROC={val_roc:.4f}  CE={val_ce:.4f}  ACC={val_acc:.4f}")
+print(f"Test ROC={test_roc:.4f}  CE={test_ce:.4f}  ACC={test_acc:.4f}")
+
+# ── Also show alpha=0 baseline for comparison ─────────────────────────────────
+p_val_base0  = results[0.0]["p_val"]
+p_test_base0 = results[0.0]["p_test"]
+p_val_corr0  = apply_correction(p_val_base0,  TRAIN_POS_RATE, METHOD)
+p_test_corr0 = apply_correction(p_test_base0, TRAIN_POS_RATE, METHOD)
+
+baseline_val_roc  = roc_auc_score(y_val,  p_val_corr0[:, 1])
+baseline_test_roc = roc_auc_score(y_test, p_test_corr0[:, 1])
+print(f"\nBaseline (alpha=0): val_ROC={baseline_val_roc:.4f}  test_ROC={baseline_test_roc:.4f}")
+print(f"Delta ROC (test): {test_roc - baseline_test_roc:+.4f}")
+
+# ── Save CSV ──────────────────────────────────────────────────────────────────
+row = {
+    "dataset":    "diabetes_readmission",
+    "method":     f"testcorr_{METHOD}",
+    "best_alpha": best_alpha,
+    "val_roc":    round(val_roc,  4),
+    "val_ce":     round(val_ce,   4),
+    "val_acc":    round(val_acc,  4),
+    "test_roc":   round(test_roc, 4),
+    "test_ce":    round(test_ce,  4),
+    "test_acc":   round(test_acc, 4),
+    "baseline_test_roc": round(baseline_test_roc, 4),
+    "delta_roc":  round(test_roc - baseline_test_roc, 4),
+}
+
+out_path = os.path.join(OUT_DIR, f"tableshift_diabetes_testcorr_{METHOD}.csv")
+pd.DataFrame([row]).to_csv(out_path, index=False)
+print(f"\nSaved: {out_path}")

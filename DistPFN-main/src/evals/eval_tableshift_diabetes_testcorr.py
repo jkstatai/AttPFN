@@ -16,6 +16,22 @@ import os, pickle
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score, log_loss, accuracy_score
+from scipy.special import softmax
+
+def cross_entropy(p, q):
+    return -np.sum(p * np.log(np.clip(q, 1e-12, 1.0)))
+
+def softmax_temperature(x, T):
+    if x.ndim == 1:
+        x = x / T
+        x = x - x.max()
+        e = np.exp(x)
+        return e / e.sum()
+    else:
+        x = x / T
+        x = x - x.max(axis=1, keepdims=True)
+        e = np.exp(x)
+        return e / e.sum(axis=1, keepdims=True)
 
 LOAD_PATH = "/scratch/jk201/AttPFN/DistPFN-main/probs_tableshift_diabetes_testcorr_val.pkl"
 OUT_DIR   = "/scratch/jk201/AttPFN/DistPFN-main/results"
@@ -61,20 +77,14 @@ def apply_correction(p, y_tr_pos_rate, method):
         return p_adj
 
     if method == "distpfn_t":
-        # Temperature scaling to match val pos rate
-        val_pos_rate = y_val.mean()
-        # Binary search for temperature T such that mean predicted pos = val_pos_rate
-        lo, hi = 0.01, 100.0
-        for _ in range(60):
-            T = (lo + hi) / 2.0
-            log_p = np.log(p + 1e-12)
-            p_t = np.exp(log_p / T)
-            p_t = p_t / p_t.sum(axis=1, keepdims=True)
-            if p_t[:, 1].mean() < val_pos_rate:
-                hi = T
-            else:
-                lo = T
-        return p_t
+        # DistPFN-T: posterior adjustment via temperature scaling
+        # Matches the original eval_tableshift_diabetes.py implementation
+        y_prior_train = np.array([1 - y_tr_pos_rate, y_tr_pos_rate])
+        P_test_avg = p.mean(axis=0)
+        tau        = cross_entropy(P_test_avg, y_prior_train)
+        P_test_adj = softmax_temperature(P_test_avg, T=tau)
+        adjusted   = (p * P_test_adj) / (y_prior_train + 1e-8)
+        return adjusted / adjusted.sum(axis=1, keepdims=True)
 
     raise ValueError(f"Unknown method: {method}")
 

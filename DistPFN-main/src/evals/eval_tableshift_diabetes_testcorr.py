@@ -184,6 +184,242 @@ def apply_correction(p, y_tr_pos_rate, method, p_val_for_fit=None, y_val_for_fit
         q_corr = expit(z + X @ theta)
         return np.column_stack((1 - q_corr, q_corr))
 
+    if method == "response_transport":
+        import hashlib
+        import warnings
+        from scipy.optimize import minimize as _rt_minimize
+        from scipy.special import expit, softmax as _rt_softmax
+        from sklearn.linear_model import LogisticRegression as _RTLogisticRegression
+        from sklearn.model_selection import StratifiedKFold
+        from sklearn.preprocessing import StandardScaler
+
+        eps = 1e-12
+
+        def check_probs(a):
+            a = np.asarray(a, dtype=float)
+            if a.ndim != 2 or a.shape[1] != 2 or len(a) == 0:
+                raise ValueError("Probabilities must have shape (n, 2).")
+            if not np.isfinite(a).all() or (a < 0).any() or (a > 1).any():
+                raise ValueError("Invalid probabilities.")
+            if not np.allclose(a.sum(axis=1), 1, atol=1e-6, rtol=1e-6):
+                raise ValueError("Probability rows must sum to one.")
+            return a
+
+        def identify(a, candidates):
+            matches = [key for key, value in candidates if a is value]
+            if len(matches) == 1:
+                return matches[0]
+            matches = [key for key, value in candidates
+                       if np.shape(a) == np.shape(value) and np.array_equal(a, value)]
+            if len(matches) != 1:
+                raise ValueError("Pass the original results[alpha]['p_val'] or results[alpha]['p_test'] array.")
+            return matches[0]
+
+        def logits(a):
+            return (np.log(np.clip(a[:, 1], eps, 1)) - np.log(np.clip(a[:, 0], eps, 1)))
+
+        def losses(y, q):
+            q = np.clip(q, eps, 1 - eps)
+            return -y * np.log(q) - (1 - y) * np.log1p(-q)
+
+        if p_val_for_fit is None or y_val_for_fit is None:
+            raise ValueError("response_transport requires validation data.")
+
+        alphas = sorted(list(alpha_grid), key=float)
+
+        base  = identify(p_val_for_fit, [(a, results[a]["p_val"]) for a in alphas])
+        split = identify(p,             [(s, results[base][f"p_{s}"]) for s in ("val", "test")])
+
+        pv = check_probs(p_val_for_fit)
+        pt = check_probs(results[base]["p_test"])
+        y  = np.asarray(y_val_for_fit).reshape(-1).astype(np.int64)
+
+        if len(np.unique(y)) != 2:
+            raise ValueError("Both validation classes are required.")
+
+        # Cache to reuse fitted model between val and test calls
+        if not hasattr(apply_correction, "_response_transport_cache"):
+            apply_correction._response_transport_cache = {}
+        cache  = apply_correction._response_transport_cache
+        digest = hashlib.blake2b(y.tobytes(), digest_size=16).hexdigest()
+        key    = (id(results), tuple(alphas), base, float(y_tr_pos_rate), digest)
+
+        if key in cache:
+            return cache[key][1 if split == "val" else 2].copy()
+
+        # Collect alpha-response profiles
+        Zv, Zt = [], []
+        for a in alphas:
+            Zv.append(logits(check_probs(results[a]["p_val"])))
+            Zt.append(logits(check_probs(results[a]["p_test"])))
+        Zv = np.column_stack(Zv)
+        Zt = np.column_stack(Zt)
+        base_index = alphas.index(base)
+
+        # DistPFN-T anchor
+        prior   = np.array([1 - y_tr_pos_rate, y_tr_pos_rate])
+        avg     = pt.mean(axis=0)
+        tau     = -np.sum(avg * np.log(np.clip(prior, eps, 1)))
+        factors = _rt_softmax(avg / tau) / (prior + 1e-8)
+
+        def anchor(a):
+            q = a * factors
+            return q[:, 1] / q.sum(axis=1)
+
+        qv = anchor(pv)
+        qt = anchor(pt)
+        ov = np.log(np.clip(qv, eps, 1)) - np.log(np.clip(1 - qv, eps, 1))
+        ot = np.log(np.clip(qt, eps, 1)) - np.log(np.clip(1 - qt, eps, 1))
+
+        class ResponseFeatures:
+            def scalar(self, Z):
+                u = np.clip((Z[:, base_index] - self.mu) / self.sd, -8, 8)
+                rbf = np.exp(-0.5 * ((u[:, None] - self.knots) / self.width) ** 2)
+                return np.column_stack((np.ones(len(Z)), u, rbf))
+
+            def raw(self, Z):
+                B = self.scalar(Z)
+                columns = [B[:, 1:]]
+                if self.loadings.shape[1]:
+                    D = Z[:, self.other] - Z[:, [base_index]]
+                    R = (D - B @ self.coef) @ self.loadings
+                    columns.extend([R, B[:, [1]] * R, R * np.abs(R)])
+                return np.column_stack(columns)
+
+            def fit(self, Z):
+                z = Z[:, base_index]
+                self.mu = float(z.mean())
+                self.sd = max(float(z.std()), 1e-6)
+                u = np.clip((z - self.mu) / self.sd, -8, 8)
+                self.knots = np.unique(np.quantile(u, [0.1, 0.3, 0.5, 0.7, 0.9]))
+                spacing    = np.diff(self.knots)
+                self.width = max(float(np.median(spacing)) if len(spacing) else 1.0, 0.35)
+                B = self.scalar(Z)
+                self.other    = [j for j in range(Z.shape[1]) if j != base_index]
+                self.loadings = np.empty((len(self.other), 0))
+                if self.other:
+                    D = Z[:, self.other] - z[:, None]
+                    penalty = np.eye(B.shape[1]) * 1e-3; penalty[0, 0] = 1e-10
+                    self.coef = np.linalg.solve(B.T @ B / len(B) + penalty, B.T @ D / len(B))
+                    residual  = D - B @ self.coef
+                    _, singular, vt = np.linalg.svd(residual, full_matrices=False)
+                    cutoff = max(1e-4 * np.sqrt(len(Z)), 0.01 * singular[0])
+                    k = min(3, int(np.sum(singular > cutoff)))
+                    self.loadings = vt[:k].T
+                F = self.raw(Z)
+                self.keep   = F.std(axis=0) > 1e-8
+                self.scaler = StandardScaler().fit(F[:, self.keep]) if self.keep.any() else None
+                return self
+
+            def transform(self, Z):
+                if self.scaler is None:
+                    return np.empty((len(Z), 0))
+                return self.scaler.transform(self.raw(Z)[:, self.keep])
+
+        def transport_weights(source, target, holdout, seed):
+            folds = min(3, len(source), len(target))
+            if folds < 2:
+                return np.ones(len(source)), np.ones(len(holdout))
+            F      = np.vstack((source, target))
+            domain = np.r_[np.zeros(len(source), dtype=int), np.ones(len(target), dtype=int)]
+            cv     = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
+            domain_oof      = np.empty(len(F))
+            hold_predictions = []
+            for tr, va in cv.split(F, domain):
+                model = _RTLogisticRegression(C=0.1, class_weight="balanced",
+                                              solver="lbfgs", max_iter=1500)
+                model.fit(F[tr], domain[tr])
+                domain_oof[va] = model.predict_proba(F[va])[:, 1]
+                if len(holdout):
+                    hold_predictions.append(model.predict_proba(holdout)[:, 1])
+            def odds(d):
+                d = np.clip(d, 1e-4, 1 - 1e-4)
+                return np.clip(d / (1 - d), 0.1, 10.0)
+            ws = odds(domain_oof[:len(source)])
+            wh = odds(np.mean(hold_predictions, axis=0)) if len(holdout) else np.empty(0)
+            return ws / ws.mean(), wh / ws.mean()
+
+        def fit_residual(F, offset, labels, weights, lam):
+            X   = np.column_stack((np.ones(len(F)), F))
+            reg = np.ones(X.shape[1]); reg[0] = 0.1
+            w   = weights / weights.sum()
+            def objective(theta):
+                eta      = offset + X @ theta
+                loss     = np.dot(w, np.logaddexp(0, eta) - labels * eta)
+                loss    += 0.5 * lam * np.dot(reg * theta, theta)
+                gradient = X.T @ (w * (expit(eta) - labels)) + lam * reg * theta
+                return float(loss), gradient
+            fitted = _rt_minimize(objective, np.zeros(X.shape[1]), jac=True,
+                                  method="L-BFGS-B", options={"maxiter": 2000, "ftol": 1e-11, "gtol": 1e-7})
+            if not fitted.success or not np.isfinite(fitted.x).all():
+                raise RuntimeError(f"Residual optimizer failed: {fitted.message}")
+            return fitted.x
+
+        def predict(F, offset, theta):
+            return expit(offset + theta[0] + F @ theta[1:])
+
+        lambdas = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)
+        mixing  = (0.25, 0.5, 0.75, 1.0)
+        nfold   = min(5, int(np.bincount(y, minlength=2).min()))
+
+        selected = None
+        gamma    = 0.0
+        final_v  = qv.copy()
+        final_t  = qt.copy()
+
+        if nfold < 2:
+            warnings.warn("Too few minority-class labels; retaining target anchor.")
+        else:
+            cv  = StratifiedKFold(n_splits=nfold, shuffle=True, random_state=42)
+            oof = np.empty((len(lambdas), len(y)))
+            oof_weights = np.empty(len(y))
+
+            for fold, (tr, va) in enumerate(cv.split(Zv, y)):
+                features = ResponseFeatures().fit(Zv[tr])
+                Ftr = features.transform(Zv[tr])
+                Fva = features.transform(Zv[va])
+                Ft  = features.transform(Zt)
+                Dtr = np.column_stack((Zv[tr, base_index], Ftr))
+                Dva = np.column_stack((Zv[va, base_index], Fva))
+                Dt  = np.column_stack((Zt[:, base_index],  Ft))
+                wtr, wva = transport_weights(Dtr, Dt, Dva, seed=42 + fold)
+                oof_weights[va] = wva
+                for j, lam in enumerate(lambdas):
+                    theta      = fit_residual(Ftr, ov[tr], y[tr], wtr, lam)
+                    oof[j, va] = predict(Fva, ov[va], theta)
+
+            wn        = oof_weights / oof_weights.sum()
+            anchor_ce = float(np.dot(wn, losses(y, qv)))
+            best_ce   = anchor_ce
+
+            for j, lam in enumerate(lambdas):
+                for g in mixing:
+                    q  = (1 - g) * qv + g * oof[j]
+                    ce = float(np.dot(wn, losses(y, q)))
+                    if ce < best_ce - 1e-8:
+                        best_ce  = ce
+                        selected = lam
+                        gamma    = g
+
+            print(f"[response_transport] alpha={base}, lambda={selected}, mix={gamma:.2f}, "
+                  f"weighted_OOF_gain={anchor_ce - best_ce:.10f}, weight_ESS={1 / np.sum(wn**2):.1f}")
+
+            if selected is not None:
+                features = ResponseFeatures().fit(Zv)
+                Fv = features.transform(Zv)
+                Ft = features.transform(Zt)
+                Dv = np.column_stack((Zv[:, base_index], Fv))
+                Dt = np.column_stack((Zt[:, base_index], Ft))
+                weights, _ = transport_weights(Dv, Dt, Dv[:0], seed=42)
+                theta   = fit_residual(Fv, ov, y, weights, selected)
+                final_v = (1 - gamma) * qv + gamma * predict(Fv, ov, theta)
+                final_t = (1 - gamma) * qt + gamma * predict(Ft, ot, theta)
+
+        cache[key] = (results,
+                      np.column_stack((1 - final_v, final_v)),
+                      np.column_stack((1 - final_t, final_t)))
+        return cache[key][1 if split == "val" else 2].copy()
+
     raise ValueError(f"Unknown method: {method}")
 
 TRAIN_POS_RATE = 0.424  # fixed from dataset stats

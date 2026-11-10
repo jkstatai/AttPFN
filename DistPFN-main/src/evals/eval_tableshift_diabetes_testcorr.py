@@ -89,18 +89,100 @@ def apply_correction(p, y_tr_pos_rate, method, p_val_for_fit=None, y_val_for_fit
 
     if method == "platt_scaling":
         # Platt scaling: fit logistic regression on val logits
-        # z = log(p1/p0) is the logit of TabPFN output
-        # LR learns: P_final = sigmoid(a*z + b)
-        # a handles miscalibration, b handles label shift
-        # Both fitted directly on val labels → more principled than distpfn_t
         z_val  = np.log(p_val_for_fit[:, 1] / (p_val_for_fit[:, 0] + 1e-12)).reshape(-1, 1)
         z_test = np.log(p[:, 1] / (p[:, 0] + 1e-12)).reshape(-1, 1)
-
         lr = LogisticRegression(C=1e10, solver='lbfgs', max_iter=1000)
         lr.fit(z_val, y_val_for_fit)
+        return lr.predict_proba(z_test)
 
-        p_final = lr.predict_proba(z_test)  # shape (n, 2)
-        return p_final
+    if method in ("distpfn_residual_platt", "distpfn_residual_beta", "distpfn_residual_rbf"):
+        from scipy.special import expit, logit
+        from scipy.optimize import minimize
+        from sklearn.model_selection import StratifiedKFold
+
+        if p_val_for_fit is None or y_val_for_fit is None:
+            raise ValueError(f"{method} requires validation probabilities and labels")
+
+        y_fit = np.asarray(y_val_for_fit, dtype=int).ravel()
+        eps = 1e-7
+
+        # Step 1: Apply DistPFN-T correction to both val and test
+        q_val = apply_correction(p_val_for_fit, y_tr_pos_rate, "distpfn_t")[:, 1]
+        q     = apply_correction(p, y_tr_pos_rate, "distpfn_t")[:, 1]
+
+        z_val = logit(np.clip(q_val, eps, 1 - eps))
+        z     = logit(np.clip(q,     eps, 1 - eps))
+
+        # Step 2: Construct residual calibration features (standardized on val)
+        mu = z_val.mean()
+        sd = max(z_val.std(), 1e-6)
+        u_val = (z_val - mu) / sd
+        u     = (z     - mu) / sd
+
+        features_val = [u_val]
+        features     = [u]
+
+        if method == "distpfn_residual_beta":
+            # Extra nonlinear feature for Beta calibration
+            b_val = np.log(np.clip(q_val * (1 - q_val), eps, None))
+            b     = np.log(np.clip(q     * (1 - q),     eps, None))
+            bmu = b_val.mean(); bsd = max(b_val.std(), 1e-6)
+            features_val.append((b_val - bmu) / bsd)
+            features.append(    (b     - bmu) / bsd)
+
+        elif method == "distpfn_residual_rbf":
+            # Gaussian RBF basis: flexible nonlinear calibration
+            knots = np.quantile(u_val, [0.1, 0.3, 0.5, 0.7, 0.9])
+            width = max(float(np.median(np.diff(knots))), 0.35)
+            for knot in knots:
+                features_val.append(np.exp(-0.5 * ((u_val - knot) / width)**2))
+                features.append(    np.exp(-0.5 * ((u     - knot) / width)**2))
+
+        X_val = np.column_stack([np.ones(len(z_val))] + features_val)
+        X     = np.column_stack([np.ones(len(z))]     + features)
+
+        # Step 3: Fit additive residual: logit(p_final) = z_distpfn_t + X @ theta
+        # theta=0 exactly recovers DistPFN-T
+        reg = np.ones(X_val.shape[1])
+        reg[0] = 0.05  # lightly regularize intercept
+
+        def fit_residual(X_train, z_train, y_train, lam):
+            def objective(theta):
+                eta  = z_train + X_train @ theta
+                loss = np.mean(np.logaddexp(0.0, eta) - y_train * eta)
+                pen  = 0.5 * lam * np.sum(reg * theta**2)
+                grad = X_train.T @ (expit(eta) - y_train) / len(y_train) + lam * reg * theta
+                return loss + pen, grad
+            opt = minimize(objective, np.zeros(X_train.shape[1]),
+                           jac=True, method="L-BFGS-B", options={"maxiter": 400})
+            return opt.x
+
+        # Step 4: Select regularization via CV (fall back to DistPFN-T if no improvement)
+        counts   = np.bincount(y_fit, minlength=2)
+        n_splits = min(5, int(counts.min()))
+        best_lam = None
+        best_ce  = log_loss(y_fit, np.clip(q_val, eps, 1 - eps))
+
+        if n_splits >= 2:
+            cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+            for lam in (0.0, 0.0001, 0.001, 0.01, 0.1):
+                oof = np.empty_like(q_val)
+                for tr, va in cv.split(X_val, y_fit):
+                    theta  = fit_residual(X_val[tr], z_val[tr], y_fit[tr], lam)
+                    oof[va] = expit(z_val[va] + X_val[va] @ theta)
+                ce = log_loss(y_fit, np.clip(oof, eps, 1 - eps))
+                if ce < best_ce - 1e-6:
+                    best_ce  = ce
+                    best_lam = lam
+
+        # No CV improvement: retain DistPFN-T
+        if best_lam is None:
+            return np.column_stack((1 - q, q))
+
+        # Step 5: Refit on all val observations
+        theta  = fit_residual(X_val, z_val, y_fit, best_lam)
+        q_corr = expit(z + X @ theta)
+        return np.column_stack((1 - q_corr, q_corr))
 
     raise ValueError(f"Unknown method: {method}")
 

@@ -21,7 +21,7 @@ pip install tableshift --break-system-packages --quiet
 
 cd /scratch/jk201/AttPFN/DistPFN-main
 
-for DATASET in acsincome acspubcov; do
+for DATASET in diabetes_readmission acsincome acspubcov; do
     echo "===== DATASET=$DATASET ====="
     DATASET=$DATASET python -m src.evals.eval_save_probs_tableshift_3set_testcorr
 done

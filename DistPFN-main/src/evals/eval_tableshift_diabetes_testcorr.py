@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score, log_loss, accuracy_score
 from scipy.special import softmax
+from sklearn.linear_model import LogisticRegression
 
 def cross_entropy(p, q):
     return -np.sum(p * np.log(np.clip(q, 1e-12, 1.0)))
@@ -62,7 +63,7 @@ for alpha in alpha_grid:
 print()
 
 # ── Helper: apply post-hoc correction ────────────────────────────────────────
-def apply_correction(p, y_tr_pos_rate, method):
+def apply_correction(p, y_tr_pos_rate, method, p_val_for_fit=None, y_val_for_fit=None):
     """Apply label-shift or temperature correction to probabilities."""
     if method == "tabpfn":
         return p
@@ -86,6 +87,21 @@ def apply_correction(p, y_tr_pos_rate, method):
         adjusted   = (p * P_test_adj) / (y_prior_train + 1e-8)
         return adjusted / adjusted.sum(axis=1, keepdims=True)
 
+    if method == "platt_scaling":
+        # Platt scaling: fit logistic regression on val logits
+        # z = log(p1/p0) is the logit of TabPFN output
+        # LR learns: P_final = sigmoid(a*z + b)
+        # a handles miscalibration, b handles label shift
+        # Both fitted directly on val labels → more principled than distpfn_t
+        z_val  = np.log(p_val_for_fit[:, 1] / (p_val_for_fit[:, 0] + 1e-12)).reshape(-1, 1)
+        z_test = np.log(p[:, 1] / (p[:, 0] + 1e-12)).reshape(-1, 1)
+
+        lr = LogisticRegression(C=1e10, solver='lbfgs', max_iter=1000)
+        lr.fit(z_val, y_val_for_fit)
+
+        p_final = lr.predict_proba(z_test)  # shape (n, 2)
+        return p_final
+
     raise ValueError(f"Unknown method: {method}")
 
 TRAIN_POS_RATE = 0.424  # fixed from dataset stats
@@ -94,8 +110,10 @@ TRAIN_POS_RATE = 0.424  # fixed from dataset stats
 p_val_base  = results[best_alpha]["p_val"]
 p_test_base = results[best_alpha]["p_test"]
 
-p_val_corr  = apply_correction(p_val_base,  TRAIN_POS_RATE, METHOD)
-p_test_corr = apply_correction(p_test_base, TRAIN_POS_RATE, METHOD)
+p_val_corr  = apply_correction(p_val_base,  TRAIN_POS_RATE, METHOD,
+                               p_val_for_fit=p_val_base, y_val_for_fit=y_val)
+p_test_corr = apply_correction(p_test_base, TRAIN_POS_RATE, METHOD,
+                               p_val_for_fit=p_val_base, y_val_for_fit=y_val)
 
 val_roc  = roc_auc_score(y_val,  p_val_corr[:, 1])
 val_ce   = log_loss(y_val,  p_val_corr)
@@ -112,8 +130,10 @@ print(f"Test ROC={test_roc:.4f}  CE={test_ce:.4f}  ACC={test_acc:.4f}")
 # ── Also show alpha=0 baseline for comparison ─────────────────────────────────
 p_val_base0  = results[0.0]["p_val"]
 p_test_base0 = results[0.0]["p_test"]
-p_val_corr0  = apply_correction(p_val_base0,  TRAIN_POS_RATE, METHOD)
-p_test_corr0 = apply_correction(p_test_base0, TRAIN_POS_RATE, METHOD)
+p_val_corr0  = apply_correction(p_val_base0,  TRAIN_POS_RATE, METHOD,
+                                p_val_for_fit=p_val_base0, y_val_for_fit=y_val)
+p_test_corr0 = apply_correction(p_test_base0, TRAIN_POS_RATE, METHOD,
+                                p_val_for_fit=p_val_base0, y_val_for_fit=y_val)
 
 baseline_val_roc  = roc_auc_score(y_val,  p_val_corr0[:, 1])
 baseline_test_roc = roc_auc_score(y_test, p_test_corr0[:, 1])

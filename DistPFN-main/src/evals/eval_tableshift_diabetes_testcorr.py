@@ -117,11 +117,17 @@ p_test_corr = apply_correction(p_test_base, TRAIN_POS_RATE, METHOD,
 
 val_roc  = roc_auc_score(y_val,  p_val_corr[:, 1])
 val_ce   = log_loss(y_val,  p_val_corr)
-val_acc  = accuracy_score(y_val,  p_val_corr[:, 1] >= 0.5)
+
+# ── Find optimal threshold on val ────────────────────────────────────────────
+thresholds  = np.arange(0.30, 0.70, 0.001)
+best_thresh = max(thresholds, key=lambda t: accuracy_score(y_val, p_val_corr[:, 1] >= t))
+val_acc     = accuracy_score(y_val,  p_val_corr[:, 1] >= best_thresh)
+
+print(f"Best threshold (val ACC): {best_thresh:.3f}")
 
 test_roc = roc_auc_score(y_test, p_test_corr[:, 1])
 test_ce  = log_loss(y_test, p_test_corr)
-test_acc = accuracy_score(y_test, p_test_corr[:, 1] >= 0.5)
+test_acc = accuracy_score(y_test, p_test_corr[:, 1] >= best_thresh)  # use val threshold on test
 
 print(f"=== METHOD={METHOD}, best_alpha={best_alpha} ===")
 print(f"Val  ROC={val_roc:.4f}  CE={val_ce:.4f}  ACC={val_acc:.4f}")
@@ -148,6 +154,7 @@ row = {
     "val_roc":    round(val_roc,  4),
     "val_ce":     round(val_ce,   4),
     "val_acc":    round(val_acc,  4),
+    "best_thresh": round(best_thresh, 3),
     "test_roc":   round(test_roc, 4),
     "test_ce":    round(test_ce,  4),
     "test_acc":   round(test_acc, 4),

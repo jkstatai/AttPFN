@@ -15,7 +15,7 @@ module load git
 
 cd /scratch/jk201/AttPFN/DistPFN-main
 
-for METHOD in tabpfn distpfn_t inverse_prior; do
+for METHOD in tabpfn distpfn_t inverse_prior platt_scaling; do
     echo "Running METHOD=$METHOD"
     METHOD=$METHOD python -m src.evals.eval_tableshift_diabetes_testcorr
 done

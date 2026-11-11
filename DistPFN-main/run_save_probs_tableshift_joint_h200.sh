@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=structured_s1_h200
+#SBATCH --job-name=joint_h200
 #SBATCH --mail-user=jk201@rice.edu
 #SBATCH --mail-type=ALL
 #SBATCH --account=ml75
@@ -39,14 +39,12 @@ print("Patched utils.py")
 path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/discretization.py"
 with open(path, 'r') as f:
     content = f.read()
-# Fix fit method: add numpy import
 if "import numpy as np\n        try:\n            X = self._validate_data" not in content:
     content = content.replace(
         "        X = self._validate_data(X, dtype=\"numeric\", force_all_finite=False)",
         "        import numpy as np\n        try:\n            X = self._validate_data(X, dtype=\"numeric\", force_all_finite=False)\n        except AttributeError:\n            X = X.to_numpy() if hasattr(X, \"to_numpy\") else np.array(X, dtype=float)"
     )
     print("Patched discretization.py fit")
-# Fix transform method: add numpy import before use
 if "import numpy as np\n        dtype = (np.float64" not in content:
     content = content.replace(
         "        dtype = (np.float64, np.float32) if self.dtype is None else self.dtype",
@@ -67,6 +65,6 @@ cd /scratch/jk201/AttPFN/DistPFN-main
 git pull
 
 for DATASET in diabetes_readmission college_scorecard; do
-    echo "===== DATASET=$DATASET ====="
-    DATASET=$DATASET python -m src.evals.eval_save_probs_tableshift_structured
+    echo "===== DATASET=$DATASET Stage 1 (GPU) ====="
+    DATASET=$DATASET python -m src.evals.eval_save_probs_tableshift_joint
 done

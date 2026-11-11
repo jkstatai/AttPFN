@@ -39,14 +39,27 @@ print("Patched utils.py")
 path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/discretization.py"
 with open(path, 'r') as f:
     content = f.read()
-# Fix fit method
-old_fit = '            X = self._validate_data(X, dtype="numeric", force_all_finite=False)'
-new_fit = '            try:\n                X = self._validate_data(X, dtype="numeric", force_all_finite=False)\n            except AttributeError:\n                X = X.to_numpy() if hasattr(X, "to_numpy") else X'
+# Fix fit method: add numpy import, simplify try/except
+old_fit = "        try:\n            X = self._validate_data(X, dtype=\"numeric\", force_all_finite=False)\n        except AttributeError:\n            X = X.to_numpy() if hasattr(X, \"to_numpy\") else X"
+new_fit = "        import numpy as np\n        try:\n            X = self._validate_data(X, dtype=\"numeric\", force_all_finite=False)\n        except AttributeError:\n            X = X.to_numpy() if hasattr(X, \"to_numpy\") else np.array(X, dtype=float)"
 if old_fit in content and new_fit not in content:
     content = content.replace(old_fit, new_fit)
     print("Patched discretization.py fit")
+elif new_fit in content:
+    print("discretization.py fit already patched")
+else:
+    # fresh install version
+    orig_fit = '            X = self._validate_data(X, dtype="numeric", force_all_finite=False)'
+    fresh_new = '        import numpy as np\n        try:\n            X = self._validate_data(X, dtype="numeric", force_all_finite=False)\n        except AttributeError:\n            X = X.to_numpy() if hasattr(X, "to_numpy") else np.array(X, dtype=float)'
+    if orig_fit in content:
+        # find and replace the whole block
+        import re
+        content = re.sub(
+            r'        X = self\._validate_data\(X, dtype="numeric", force_all_finite=False\)',
+            fresh_new, content, count=1)
+        print("Patched discretization.py fit (fresh)")
 # Fix transform method: ensure numpy imported before use
-if "dtype = (np.float64, np.float32)" in content and "import numpy as np\n        dtype = (np.float64" not in content:
+if "import numpy as np\n        dtype = (np.float64" not in content:
     content = content.replace(
         "        dtype = (np.float64, np.float32) if self.dtype is None else self.dtype",
         "        import numpy as np\n        dtype = (np.float64, np.float32) if self.dtype is None else self.dtype"

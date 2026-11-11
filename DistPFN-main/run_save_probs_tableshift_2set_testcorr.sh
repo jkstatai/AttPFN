@@ -17,6 +17,7 @@ module load git
 
 export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxG"
 
+pip install xport --break-system-packages --quiet
 pip install tableshift --break-system-packages --quiet
 
 cd /scratch/jk201/AttPFN/DistPFN-main

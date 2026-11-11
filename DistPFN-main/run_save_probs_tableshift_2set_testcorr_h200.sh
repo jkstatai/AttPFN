@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=save_tableshift_2set_testcorr
+#SBATCH --job-name=save_ts_h200
 #SBATCH --mail-user=jk201@rice.edu
 #SBATCH --mail-type=ALL
 #SBATCH --account=ml75

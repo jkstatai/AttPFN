@@ -17,8 +17,37 @@ module load git
 
 export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxG"
 
-pip install xport --break-system-packages --quiet
 pip install tableshift --break-system-packages --quiet
+
+# Patch tableshift: fix xport.v56 and DIVISION column bug
+python3 << 'PATCH'
+path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/utils.py"
+with open(path, 'r') as f:
+    content = f.read()
+content = content.replace("import xport.v56\n", "")
+content = content.replace("import xport\n", "")
+old = "        obj = xport.v56.load(f)"
+new = "        import pandas as _pd_xpt\n        return _pd_xpt.read_sas(f.name, format='xport', encoding='utf-8', chunksize=None)"
+content = content.replace(old, new)
+with open(path, 'w') as f:
+    f.write(content)
+print("Patched utils.py")
+
+path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/features.py"
+with open(path, 'r') as f:
+    content = f.read()
+marker = "transformed = self.transform_features(data)"
+patch_a = "\n        if domain_label_colname and domain_label_colname not in transformed.columns:\n            transformed[domain_label_colname] = data[domain_label_colname].values\n            try:\n                transformed[domain_label_colname] = transformed[domain_label_colname].astype(data[domain_label_colname].dtype)\n            except Exception:\n                transformed[domain_label_colname] = transformed[domain_label_colname].astype(str)"
+if marker in content and patch_a not in content:
+    content = content.replace(marker, marker + patch_a)
+marker2 = "transformed = self.fit_transform_domain_labels(transformed, domain_label_colname)"
+patch_b = "        transformed[domain_label_colname] = transformed[domain_label_colname].astype(object)\n        "
+if marker2 in content and patch_b not in content:
+    content = content.replace(marker2, patch_b + marker2)
+with open(path, 'w') as f:
+    f.write(content)
+print("Patched features.py")
+PATCH
 
 cd /scratch/jk201/AttPFN/DistPFN-main
 

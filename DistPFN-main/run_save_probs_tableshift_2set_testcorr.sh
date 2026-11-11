@@ -19,8 +19,9 @@ export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxG"
 
 pip install tableshift --break-system-packages --quiet
 
-# Patch tableshift: fix xport.v56 and DIVISION column bug
+# Patch tableshift: fix xport.v56, DIVISION, and discretization bugs
 python3 << 'PATCH'
+# --- Fix 1: utils.py (xport.v56 -> pandas.read_sas) ---
 path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/utils.py"
 with open(path, 'r') as f:
     content = f.read()
@@ -33,6 +34,7 @@ with open(path, 'w') as f:
     f.write(content)
 print("Patched utils.py")
 
+# --- Fix 2: features.py (DIVISION column) ---
 path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/features.py"
 with open(path, 'r') as f:
     content = f.read()
@@ -47,11 +49,23 @@ if marker2 in content and patch_b not in content:
 with open(path, 'w') as f:
     f.write(content)
 print("Patched features.py")
+
+# --- Fix 3: discretization.py (_validate_data removed in newer sklearn) ---
+path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/discretization.py"
+with open(path, 'r') as f:
+    content = f.read()
+old = 'X = self._validate_data(X, dtype="numeric", force_all_finite=False)'
+new = 'try:\n            X = self._validate_data(X, dtype="numeric", force_all_finite=False)\n        except AttributeError:\n            import numpy as np\n            X = np.array(X, dtype=float)'
+if old in content and new not in content:
+    content = content.replace(old, new)
+    with open(path, 'w') as f:
+        f.write(content)
+print("Patched discretization.py")
 PATCH
 
 cd /scratch/jk201/AttPFN/DistPFN-main
 
-for DATASET in nhanes_lead college_scorecard; do
+for DATASET in college_scorecard; do
     echo "===== DATASET=$DATASET ====="
     DATASET=$DATASET python -m src.evals.eval_save_probs_tableshift_2set_testcorr
 done

@@ -35,21 +35,7 @@ with open(path, 'w') as f:
     f.write(content)
 print("Patched utils.py")
 
-# --- Fix 2: features.py (StringDtype fillna) ---
-path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/features.py"
-with open(path, 'r') as f:
-    content = f.read()
-orig = "            na_values = np.array(self.na_values).astype(data.dtype)"
-fixed = "            try:\n                na_values = np.array(self.na_values).astype(data.dtype)\n            except (TypeError, AttributeError, ValueError):\n                na_values = np.array(self.na_values)"
-if orig in content and fixed not in content:
-    content = content.replace(orig, fixed)
-    print("Patched features.py fillna")
-else:
-    print("features.py fillna already patched")
-with open(path, 'w') as f:
-    f.write(content)
-
-# --- Fix 3: discretization.py (_validate_data removed in newer sklearn) ---
+# --- Fix 2: discretization.py (_validate_data removed in newer sklearn) ---
 path = "/home/jk201/.local/lib/python3.11/site-packages/tableshift/core/discretization.py"
 with open(path, 'r') as f:
     content = f.read()

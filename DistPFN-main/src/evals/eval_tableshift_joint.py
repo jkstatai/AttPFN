@@ -475,7 +475,7 @@ def apply_correction(p, y_tr_pos_rate, method, p_val_for_fit=None, y_val_for_fit
             # fallback to distpfn_t
             return apply_correction(p, y_tr_pos_rate, "distpfn_t")
 
-        enc = _FM().fit(np.vstack((Xs, X_target)), names)
+        enc = _FM().fit(np.vstack((Xs[:min(len(Xs),5000)], X_target, X_test_f)), names)
         cv = StratifiedKFold(nfold, shuffle=True, random_state=SEED)
         oof = np.empty(len(y)); oof_platt = np.empty(len(y))
         for f,(tr,va) in enumerate(cv.split(X_target,y)):

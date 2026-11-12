@@ -52,6 +52,27 @@ def softmax_temperature(x, T):
     x = x / T; x -= x.max(axis=1, keepdims=True); e = np.exp(x)
     return e / e.sum(axis=1, keepdims=True)
 
+# ── Shared helper (used by response_transport and joint_shift) ────────────────
+def check_probs(a):
+    a = np.asarray(a, dtype=float)
+    if a.ndim != 2 or a.shape[1] != 2 or len(a) == 0:
+        raise ValueError("Probabilities must have shape (n, 2).")
+    if not np.isfinite(a).all() or (a < 0).any() or (a > 1).any():
+        raise ValueError("Invalid probabilities.")
+    if not np.allclose(a.sum(axis=1), 1, atol=1e-6, rtol=1e-6):
+        raise ValueError("Probability rows must sum to one.")
+    return a
+
+def identify(a, candidates):
+    matches = [key for key, value in candidates if a is value]
+    if len(matches) == 1:
+        return matches[0]
+    matches = [key for key, value in candidates
+               if np.shape(a) == np.shape(value) and np.array_equal(a, value)]
+    if len(matches) != 1:
+        raise ValueError("Pass the original results[alpha]['p_val'] or ['p_test'] array.")
+    return matches[0]
+
 # ── Correction methods ────────────────────────────────────────────────────────
 def apply_correction(p, y_tr_pos_rate, method, p_val_for_fit=None, y_val_for_fit=None):
     if method == "tabpfn":
@@ -74,26 +95,6 @@ def apply_correction(p, y_tr_pos_rate, method, p_val_for_fit=None, y_val_for_fit
         from sklearn.preprocessing import StandardScaler
 
         eps = 1e-12
-
-        def check_probs(a):
-            a = np.asarray(a, dtype=float)
-            if a.ndim != 2 or a.shape[1] != 2 or len(a) == 0:
-                raise ValueError("Probabilities must have shape (n, 2).")
-            if not np.isfinite(a).all() or (a < 0).any() or (a > 1).any():
-                raise ValueError("Invalid probabilities.")
-            if not np.allclose(a.sum(axis=1), 1, atol=1e-6, rtol=1e-6):
-                raise ValueError("Probability rows must sum to one.")
-            return a
-
-        def identify(a, candidates):
-            matches = [key for key, value in candidates if a is value]
-            if len(matches) == 1:
-                return matches[0]
-            matches = [key for key, value in candidates
-                       if np.shape(a) == np.shape(value) and np.array_equal(a, value)]
-            if len(matches) != 1:
-                raise ValueError("Pass the original results[alpha]['p_val'] or ['p_test'] array.")
-            return matches[0]
 
         def logits(a):
             return np.log(np.clip(a[:, 1], eps, 1)) - np.log(np.clip(a[:, 0], eps, 1))

@@ -19,7 +19,11 @@ warnings.filterwarnings("ignore")
 
 DATASET   = os.environ.get("DATASET", "diabetes_readmission")
 ROOT      = Path("/scratch/jk201/AttPFN/DistPFN-main")
-IN_PATH   = ROOT / f"probs_tableshift_{DATASET}_2set_testcorr_val.pkl"
+# Try 2set_testcorr first, fall back to testcorr
+_in1 = ROOT / f"probs_tableshift_{DATASET}_2set_testcorr_val.pkl"
+_in2 = ROOT / f"probs_tableshift_{DATASET}_testcorr_val.pkl"
+IN_PATH = _in1 if _in1.exists() else _in2
+print(f"Using input: {IN_PATH}")
 OUT_PATH  = ROOT / f"probs_tableshift_{DATASET}_boost_val.pkl"
 CACHE_DIR = "/scratch/jk201/tableshift_cache"
 SCHEMA    = "rt_feature_cache_v1"

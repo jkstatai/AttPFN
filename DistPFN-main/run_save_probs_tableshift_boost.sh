@@ -55,7 +55,8 @@ PATCH
 cd /scratch/jk201/AttPFN/DistPFN-main
 git pull
 
-for DATASET in diabetes_readmission college_scorecard; do
+# college_scorecard boost pkl already exists; only run diabetes
+for DATASET in diabetes_readmission; do
     echo "===== DATASET=$DATASET Stage 1b (CPU, format conversion) ====="
     DATASET=$DATASET OVERWRITE=1 python -m src.evals.eval_save_probs_tableshift_boost
 done

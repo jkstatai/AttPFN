@@ -20,10 +20,11 @@ export TABPFN_TOKEN="tabpfn_sk_PJUW_BtQaD_Z39_OAF_B_67cYbxG"
 
 echo "SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID"
 
-cd /scratch/jk201/AttPFN
+cd /scratch/jk201/AttPFN/DistPFN-main
 git pull
 
-python ICML/eval/eval_save_probs_tableshift_joint_shift.py \
+PYTHONPATH=/scratch/jk201/AttPFN/DistPFN-main \
+python /scratch/jk201/AttPFN/ICML/eval/eval_save_probs_tableshift_joint_shift.py \
     --model-version v3.5 \
     --device cuda \
     --n-estimators 8 \

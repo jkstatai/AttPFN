@@ -15,9 +15,10 @@ module load git
 
 echo "Running Stage 2: joint shift eval"
 
-cd /scratch/jk201/AttPFN
+cd /scratch/jk201/AttPFN/DistPFN-main
 git pull
 
-python ICML/eval/eval_tableshift_joint_shift.py \
+PYTHONPATH=/scratch/jk201/AttPFN/DistPFN-main \
+python /scratch/jk201/AttPFN/ICML/eval/eval_tableshift_joint_shift.py \
     --cache-dir /scratch/jk201/AttPFN/ICML/data/joint_shift_benchmark \
     --results-dir /scratch/jk201/AttPFN/ICML/results/joint_shift_benchmark

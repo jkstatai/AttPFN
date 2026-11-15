@@ -28,4 +28,5 @@ python /scratch/jk201/AttPFN/ICML/eval/eval_save_probs_tableshift_joint_shift.py
     --model-version v3.5 \
     --device cuda \
     --n-estimators 8 \
+    --families all \
     --cache-dir /scratch/jk201/AttPFN/ICML/data/joint_shift_benchmark

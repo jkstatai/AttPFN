@@ -13,11 +13,26 @@ Methods (all scored on the same rows, thresholds and folds):
   rt_ot_rot           NEW method: rt_ot + rotation features from the slope views,
                       phi_kl = G_k c_l - G_l c_k (k<l) and G_k, appended to the RT
                       response features inside the same weighted logistic fit.
+  rt_safe             FINAL method: rt_ot_rot behind a safety layer built for small
+                      calibration sets (see safe_layer). Uses DistPFN-T unless the
+                      out-of-fold calibration evidence says NEW ranks better:
+                        1. needs >= 20 calibration rows in the smaller class;
+                        2. shrinkage: logit q = logit q_D + w (logit q_NEW - logit q_D),
+                           w in {.25,.5,.75,1} picked on out-of-fold calibration loss;
+                        3. adopt w only if its gain beats 1 standard error (z = 1).
+                      The loss is cross-entropy after a Platt refit of each score, so
+                      fixing the class balance (label shift) does not count as a gain;
+                      only better ranking does (ROC / tuned accuracy are ranking metrics).
+  rt_safe_strict      ablation: z = 1.645 (one-sided 5% test) instead of 1
+  rt_safe_full        ablation: all-or-nothing (w = 1 only), no shrinkage
+  rt_safe_nogate      ablation: shrinkage only, adopt the best w without the test (z = 0)
 
 The RT core (_probs through ResponseTransportCalibrator) is byte-for-byte the code of
 eval_tableshift_joint_shift.py, so tabpfn / distpfn_t / response_transport /
 platt_scaling reproduce Table 1 from identical Stage 1 inputs. The new methods use
 ResponseTransportCalibratorPlus, a subclass that only appends the extra features.
+The rt_safe* methods refit nothing: they only combine the saved out-of-fold and test
+predictions of distpfn_t and rt_ot_rot, so all other methods are unchanged.
 
 Model/threshold/view selection never reads test outcomes. Each outer calibration
 fold refits every method using only that fold's training labels; the final fit uses
@@ -504,11 +519,19 @@ class EvalConfig:
     include_ablation: bool = False
     include_ot: bool = True       # NEW methods rt_ot and rt_ot_rot
     threads: int = 2
+    include_safe: bool = True     # FINAL method rt_safe (+ ablations); needs include_ot
+    safe_z: float = 1.0           # adopt only if gain > safe_z x standard error
+    safe_min_events: int = 20     # minimum calibration rows in the smaller class
+    safe_weights: tuple = (0.25, 0.5, 0.75, 1.0)
 
     def check(self):
         if min(self.folds,self.rt_folds)<2 or self.threads<1:
             raise ValueError('Use >=2 calibration/RT folds and >=1 CPU thread')
         if self.alpha_selection not in ('auc','zero'): raise ValueError('Unknown alpha selection')
+        w=tuple(float(x) for x in self.safe_weights)
+        if (not w or any(not 0<x<=1 for x in w) or list(w)!=sorted(set(w))
+                or self.safe_z<0 or self.safe_min_events<2):
+            raise ValueError('safe_weights must be increasing in (0,1]; safe_z>=0; safe_min_events>=2')
         return self
 
 
@@ -649,6 +672,75 @@ def predict_rt_plus(fit,P,E=None):
     return fit['model'].predict_profiles(logits_profiles(P),anchor,E)
 
 
+# -------------------- FINAL: safety layer for small calibration sets -------------
+# name: (z, weights); None means "use the EvalConfig value".
+SAFE_VARIANTS={'rt_safe':(None,None),'rt_safe_strict':(1.645,None),
+               'rt_safe_full':(None,(1.0,)),'rt_safe_nogate':(0.0,None)}
+SAFE_METHODS=tuple(SAFE_VARIANTS)
+
+
+def _logit1(q):
+    q=np.clip(np.asarray(q,float),_EPS,1-_EPS)
+    return np.log(q)-np.log1p(-q)
+
+
+def _platt_ce_rows(y,s,ridge=1e-6,iters=100):
+    """Per-row cross-entropy after refitting y ~ a + b*s on these rows (Newton).
+
+    The refit removes calibration differences (class balance, scale), so comparing
+    two scores with this loss compares how well they RANK the rows.
+    """
+    s=np.asarray(s,float); X=np.column_stack((np.ones_like(s),s)); w=np.array([0.,1.])
+    def total(w): return float(_loss(y,expit(X@w)).sum()+.5*ridge*(w@w))
+    cur=total(w)
+    for _ in range(iters):
+        p=expit(X@w)
+        g=X.T@(p-y)+ridge*w
+        H=(X*(p*(1-p))[:,None]).T@X+ridge*np.eye(2)
+        step=np.linalg.solve(H,g); t=1.
+        while t>1e-8 and total(w-t*step)>cur+1e-12: t/=2
+        w=w-t*step; new=total(w)
+        if cur-new<1e-10: break
+        cur=new
+    return _loss(y,expit(X@w))
+
+
+def safe_layer(y,base_oof,new_oof,base_test,new_test,*,z,weights,min_events):
+    """Shrink NEW toward DistPFN-T and adopt it only with enough calibration evidence.
+
+    Uses calibration labels and OUT-OF-FOLD calibration predictions only:
+      1. fewer than min_events rows in the smaller class -> DistPFN-T (no adaptation);
+      2. for each w, score s_w = logit q_D + w (logit q_NEW - logit q_D); pick the w with
+         the lowest mean Platt-refit cross-entropy (ties -> smaller w);
+      3. d_i = loss_i(DistPFN-T) - loss_i(s_w); adopt w if mean(d) > z * sd(d)/sqrt(n),
+         otherwise DistPFN-T. Small n -> large standard error -> stays with DistPFN-T.
+    Returns calibration OOF predictions, test predictions and a diagnostics dict.
+    """
+    y=_labels(y,len(base_oof)); events=int(np.bincount(y,minlength=2).min())
+    lb,ln=_logit1(base_oof),_logit1(new_oof)
+    base_loss=_platt_ce_rows(y,lb); best=None
+    for w in weights:
+        loss=_platt_ce_rows(y,lb+w*(ln-lb))
+        if best is None or loss.mean()<best[0]-1e-12: best=(float(loss.mean()),float(w),loss)
+    _,w_best,loss=best
+    d=base_loss-loss; gain=float(d.mean()); se=float(d.std(ddof=1)/np.sqrt(len(d)))
+    enough=events>=min_events
+    adopted=bool(enough and gain>z*se)
+    w=w_best if adopted else 0.
+    if w==0.:
+        q_oof,q_test=np.asarray(base_oof,float).copy(),np.asarray(base_test,float).copy()
+    elif w==1.:
+        q_oof,q_test=np.asarray(new_oof,float).copy(),np.asarray(new_test,float).copy()
+    else:
+        q_oof=expit(lb+w*(ln-lb))
+        lbt,lnt=_logit1(base_test),_logit1(new_test)
+        q_test=expit(lbt+w*(lnt-lbt))
+    info=dict(weight=float(w),best_weight=w_best,gain=gain,se=se,z_used=float(z),
+              z_score=gain/se if se>0 else float('nan'),events=events,
+              enough_events=bool(enough),adopted=adopted)
+    return q_oof,q_test,info
+
+
 def fit_predictions(y_cal,results,alphas,source_prior,cfg,ot=None):
     """No y_test or true shift/target-prior parameters accepted by this function."""
     cfg.check(); y=_labels(y_cal,len(y_cal))
@@ -711,6 +803,13 @@ def fit_predictions(y_cal,results,alphas,source_prior,cfg,ot=None):
         diag['rt_ot']=dict(view=str(r1['view']),summary=r1['model'].summary_,n_views=len(view_labels))
         diag['rt_ot_rot']=dict(view=str(r2['view']),summary=r2['model'].summary_,n_views=len(view_labels),
                                n_extra_features=int(E.shape[1]))
+        if cfg.include_safe:
+            for name,(z,weights) in SAFE_VARIANTS.items():
+                qo,qt,info=safe_layer(y,oof['distpfn_t'],oof['rt_ot_rot'],pred['distpfn_t'],pred['rt_ot_rot'],
+                                      z=cfg.safe_z if z is None else z,
+                                      weights=tuple(cfg.safe_weights) if weights is None else weights,
+                                      min_events=cfg.safe_min_events)
+                oof[name]=qo; pred[name]=qt; diag[name]=info
     thresholds={name:best_threshold(y,q) for name,q in oof.items()}
     selection={name:metrics(y,q,thresholds[name]) for name,q in oof.items()}
     return dict(pred=pred,oof=oof,thresholds=thresholds,diagnostics=diag,
@@ -720,6 +819,8 @@ def fit_predictions(y_cal,results,alphas,source_prior,cfg,ot=None):
 def _view_info(method,fitted,alphas):
     """best_alpha (float, NaN for an OT view), best_view (label) and number of views."""
     d=fitted['diagnostics']
+    if method in SAFE_METHODS:
+        return _view_info('rt_ot_rot',fitted,alphas) if d[method]['weight']>0 else (0.,'0',1)
     if method=='response_transport':
         return float(d['best_alpha']),f"{float(d['best_alpha']):g}",len(alphas)
     if method in NEW_METHODS:
@@ -728,6 +829,12 @@ def _view_info(method,fitted,alphas):
         except ValueError: a=float('nan'); label=view
         return a,label,d[method]['n_views']
     return 0.,'0',1
+
+
+def _safe_columns(info):
+    """Per-row record of the safety decision (NaN for methods without one)."""
+    keys=('weight','gain','se','events')
+    return {f'safe_{k}':(float(info[k]) if info else np.nan) for k in keys}
 
 
 def evaluate_case(obj,cfg,*,allow_test_double=False):
@@ -774,7 +881,8 @@ def evaluate_case(obj,cfg,*,allow_test_double=False):
                          stage2_all_methods_seconds=elapsed,
                          cal_selection_roc=fitted['selection_diagnostics'][method]['roc'],
                          cal_selection_ce=fitted['selection_diagnostics'][method]['ce'],
-                         cal_selection_acc=fitted['selection_diagnostics'][method]['acc_tuned']))
+                         cal_selection_acc=fitted['selection_diagnostics'][method]['acc_tuned'],
+                         **_safe_columns(fitted['diagnostics'].get(method) if method in SAFE_METHODS else None)))
     return pd.DataFrame(rows),fitted
 
 
@@ -795,7 +903,7 @@ def aggregate(frame,seed=42,bootstrap_reps=2000):
         n_datasets=('dataset_id','nunique'),min_seeds=('n_seeds','min'),max_seeds=('n_seeds','max')).reset_index()
     diffs=[]; rng=np.random.default_rng(seed)
     present=list(frame.method.unique())
-    for ours_name in [m for m in ('response_transport',)+NEW_METHODS if m in present]:
+    for ours_name in [m for m in ('response_transport',)+NEW_METHODS+SAFE_METHODS if m in present]:
         ours=frame[frame.method==ours_name]
         for other in [m for m in present if m!=ours_name]:
             ref=frame[frame.method==other]
@@ -889,14 +997,18 @@ def main(argv=None):
     p.add_argument('--seed',type=int,default=42); p.add_argument('--threads',type=int,default=2)
     p.add_argument('--alpha-selection',choices=['auc','zero'],default='auc')
     p.add_argument('--no-platt',action='store_true'); p.add_argument('--include-ablation',action='store_true')
-    p.add_argument('--no-ot',action='store_true',help='skip the new rt_ot / rt_ot_rot methods')
+    p.add_argument('--no-ot',action='store_true',help='skip the new rt_ot / rt_ot_rot methods (and rt_safe)')
+    p.add_argument('--no-safe',action='store_true',help='skip the rt_safe methods')
+    p.add_argument('--safe-z',type=float,default=1.0,help='rt_safe adopts NEW only if gain > z x SE')
+    p.add_argument('--safe-min-events',type=int,default=20,help='rt_safe needs this many rows in the smaller calibration class')
     p.add_argument('--workers',type=int,default=0,help='parallel cache files; 0 = SLURM_CPUS_PER_TASK // threads')
     p.add_argument('--overwrite',action='store_true'); p.add_argument('--fail-fast',action='store_true')
     p.add_argument('--allow-test-double',action='store_true',help=argparse.SUPPRESS)
     args=p.parse_args(argv)
     cfg=EvalConfig(folds=args.folds,rt_folds=args.rt_folds,seed=args.seed,threads=args.threads,
                    alpha_selection=args.alpha_selection,include_platt=not args.no_platt,
-                   include_ablation=args.include_ablation,include_ot=not args.no_ot).check()
+                   include_ablation=args.include_ablation,include_ot=not args.no_ot,
+                   include_safe=not args.no_safe,safe_z=args.safe_z,safe_min_events=args.safe_min_events).check()
     workers=args.workers or max(1,int(os.environ.get('SLURM_CPUS_PER_TASK','1'))//cfg.threads)
     code_hash=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     eval_hash=hashlib.sha256(json.dumps(dict(config=asdict(cfg),code=code_hash),sort_keys=True).encode()).hexdigest()[:12]
@@ -944,6 +1056,7 @@ def main(argv=None):
                      n_errors=len(errors),notes=['Only binary datasets; report Stage 1 support exclusions.',
                      'Source context and fixed ensemble count are shared by all methods.',
                      'RT, rt_ot, rt_ot_rot and Platt use target calibration labels; raw TabPFN/DistPFN-T do not for probability fitting.',
+                     'rt_safe* combine saved OOF/test predictions of distpfn_t and rt_ot_rot; the decision uses calibration labels only.',
                      'OT views and slope views were computed label-free in Stage 1 (source X and unlabeled cal/test X only).',
                      'All tuned thresholds use calibration labels. acc_05 is reported separately.',
                      'Corruption families are synthetic measurement/dependence changes, not all real-world feature shifts.',
